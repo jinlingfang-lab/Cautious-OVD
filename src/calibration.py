@@ -1,0 +1,237 @@
+"""Zero-retrain post-hoc detection calibrators (M0 through M5).
+
+All calibrators expose a common .fit(records) / .predict(records) interface and
+operate strictly on cached predictions + geometric/quality features fitted on cal_clean.
+"""
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from src.quality import QUALITY_FEATURE_NAMES
+
+
+def safe_logit(p: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Clamp probabilities to (eps, 1-eps) and map to log-odds."""
+    clipped = np.clip(np.asarray(p, dtype=np.float64), eps, 1.0 - eps)
+    return np.log(clipped / (1.0 - clipped))
+
+
+def sigmoid(z: np.ndarray) -> np.ndarray:
+    """Numerically stable logistic sigmoid."""
+    z_arr = np.clip(np.asarray(z, dtype=np.float64), -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-z_arr))
+
+
+def _fit_logistic(
+    features: np.ndarray, targets: np.ndarray, l2: float = 1e-4, max_iter: int = 120
+) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
+    """Fit L2-regularized logistic regression with feature standardization."""
+    x_np = np.asarray(features, dtype=np.float64)
+    y_np = np.asarray(targets, dtype=np.float64).reshape(-1)
+    mean = x_np.mean(axis=0)
+    std = np.where(x_np.std(axis=0) > 1e-6, x_np.std(axis=0), 1.0)
+    x_std = (x_np - mean) / std
+
+    x_t = torch.tensor(x_std, dtype=torch.float64)
+    y_t = torch.tensor(y_np, dtype=torch.float64)
+    d = x_t.shape[1]
+    w = torch.zeros(d, dtype=torch.float64, requires_grad=True)
+    b = torch.zeros(1, dtype=torch.float64, requires_grad=True)
+
+    optimizer = torch.optim.LBFGS([w, b], lr=0.5, max_iter=max_iter, line_search_fn="strong_wolfe")
+
+    def closure():
+        optimizer.zero_grad()
+        logits = x_t @ w + b
+        loss = F.binary_cross_entropy_with_logits(logits, y_t) + 0.5 * l2 * (w * w).sum()
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    return (
+        w.detach().cpu().numpy(),
+        float(b.detach().cpu().item()),
+        mean.astype(np.float64),
+        std.astype(np.float64),
+    )
+
+
+def _predict_logistic(
+    features: np.ndarray, params: tuple[np.ndarray, float, np.ndarray, np.ndarray]
+) -> np.ndarray:
+    w, b, mean, std = params
+    x_std = (np.asarray(features, dtype=np.float64) - mean) / std
+    return sigmoid(x_std @ w + b)
+
+
+def _extract_quality_matrix(records: dict[str, np.ndarray]) -> np.ndarray:
+    if "quality" in records:
+        return np.asarray(records["quality"], dtype=np.float64)
+    cols = [np.asarray(records[name], dtype=np.float64) for name in QUALITY_FEATURE_NAMES]
+    return np.column_stack(cols)
+
+
+def _extract_scale_matrix(records: dict[str, np.ndarray]) -> np.ndarray:
+    logit_s = safe_logit(records["scores"])
+    log_area = np.log(np.clip(records["norm_area"], 1e-6, None))
+    log_ar = np.log(np.clip(records["aspect_ratio"], 1e-3, 1e3))
+    center_d = np.asarray(records["center_dist"], dtype=np.float64)
+    return np.column_stack([logit_s, log_area, log_ar, center_d])
+
+
+class RawCalibrator:
+    """M0: unmodified detector confidence scores."""
+
+    name = "M0_raw"
+
+    def fit(self, records: dict[str, np.ndarray]) -> "RawCalibrator":
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return np.clip(np.asarray(records["scores"], dtype=np.float64), 0.0, 1.0)
+
+
+class PlattCalibrator:
+    """M1: global 1D Platt scaling on logit(score)."""
+
+    name = "M1_platt"
+
+    def __init__(self, l2: float = 1e-4):
+        self.l2 = l2
+        self._params = None
+
+    def fit(self, records: dict[str, np.ndarray]) -> "PlattCalibrator":
+        x = safe_logit(records["scores"]).reshape(-1, 1)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        self._params = _fit_logistic(x, y, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        x = safe_logit(records["scores"]).reshape(-1, 1)
+        return _predict_logistic(x, self._params)
+
+
+class ClasswisePlattCalibrator:
+    """M2: per-class Platt scaling with fallback to global Platt on rare classes."""
+
+    name = "M2_class_platt"
+
+    def __init__(self, l2: float = 1e-4, min_samples: int = 30):
+        self.l2 = l2
+        self.min_samples = min_samples
+        self._global_params = None
+        self._class_params: dict[int, tuple] = {}
+
+    def fit(self, records: dict[str, np.ndarray]) -> "ClasswisePlattCalibrator":
+        x_all = safe_logit(records["scores"]).reshape(-1, 1)
+        y_all = np.asarray(records["is_tp"], dtype=np.float64)
+        c_all = np.asarray(records["class_ids"], dtype=np.int64)
+        self._global_params = _fit_logistic(x_all, y_all, l2=self.l2)
+        self._class_params = {}
+        for cls_id in np.unique(c_all):
+            mask = c_all == cls_id
+            y_cls = y_all[mask]
+            if int(mask.sum()) >= self.min_samples and len(np.unique(y_cls)) >= 2:
+                self._class_params[int(cls_id)] = _fit_logistic(x_all[mask], y_cls, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        x_all = safe_logit(records["scores"]).reshape(-1, 1)
+        c_all = np.asarray(records["class_ids"], dtype=np.int64)
+        out = _predict_logistic(x_all, self._global_params)
+        for cls_id, params in self._class_params.items():
+            mask = c_all == cls_id
+            if np.any(mask):
+                out[mask] = _predict_logistic(x_all[mask], params)
+        return out
+
+
+class ScaleAwareCalibrator:
+    """M3: logistic calibrator over [logit(score), log(norm_area), log(aspect), center_dist]."""
+
+    name = "M3_scale"
+
+    def __init__(self, l2: float = 1e-4):
+        self.l2 = l2
+        self._params = None
+
+    def _features(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return _extract_scale_matrix(records)
+
+    def fit(self, records: dict[str, np.ndarray]) -> "ScaleAwareCalibrator":
+        x = self._features(records)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        self._params = _fit_logistic(x, y, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return _predict_logistic(self._features(records), self._params)
+
+
+class ScaleQualityCalibrator:
+    """M4: scale features + 7D no-reference image quality features."""
+
+    name = "M4_scale_quality"
+
+    def __init__(self, l2: float = 1e-4):
+        self.l2 = l2
+        self._params = None
+
+    def _features(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return np.column_stack([_extract_scale_matrix(records), _extract_quality_matrix(records)])
+
+    def fit(self, records: dict[str, np.ndarray]) -> "ScaleQualityCalibrator":
+        x = self._features(records)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        self._params = _fit_logistic(x, y, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return _predict_logistic(self._features(records), self._params)
+
+
+class PromptConsistencyCalibrator:
+    """M5: M4 + multi-prompt score dispersion and box agreement (falls back to M4 if absent)."""
+
+    name = "M5_scale_quality_prompt"
+
+    def __init__(self, l2: float = 1e-4):
+        self.l2 = l2
+        self._has_prompt_feats = False
+        self._params = None
+
+    def _features(self, records: dict[str, np.ndarray], with_prompt: bool) -> np.ndarray:
+        base = np.column_stack([_extract_scale_matrix(records), _extract_quality_matrix(records)])
+        if not with_prompt:
+            return base
+        p_std = np.asarray(records["prompt_score_std"], dtype=np.float64)
+        p_agree = np.asarray(records["prompt_iou_agree"], dtype=np.float64)
+        return np.column_stack([base, p_std, p_agree])
+
+    def fit(self, records: dict[str, np.ndarray]) -> "PromptConsistencyCalibrator":
+        self._has_prompt_feats = (
+            "prompt_score_std" in records and "prompt_iou_agree" in records
+        )
+        x = self._features(records, self._has_prompt_feats)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        self._params = _fit_logistic(x, y, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        use_prompt = (
+            self._has_prompt_feats
+            and "prompt_score_std" in records
+            and "prompt_iou_agree" in records
+        )
+        return _predict_logistic(self._features(records, use_prompt), self._params)
+
+
+CALIBRATORS = {
+    "M0": RawCalibrator,
+    "M1": PlattCalibrator,
+    "M2": ClasswisePlattCalibrator,
+    "M3": ScaleAwareCalibrator,
+    "M4": ScaleQualityCalibrator,
+    "M5": PromptConsistencyCalibrator,
+}

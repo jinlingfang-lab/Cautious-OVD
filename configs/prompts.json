@@ -1,0 +1,77 @@
+{
+  "classes": [
+    "pedestrian",
+    "rider",
+    "car",
+    "truck",
+    "bus",
+    "train",
+    "motorcycle",
+    "bicycle",
+    "traffic light",
+    "traffic sign"
+  ],
+  "safety_critical_classes": [
+    "pedestrian",
+    "rider",
+    "traffic light",
+    "traffic sign"
+  ],
+  "prompt_sets": {
+    "canonical": [
+      "pedestrian",
+      "rider",
+      "car",
+      "truck",
+      "bus",
+      "train",
+      "motorcycle",
+      "bicycle",
+      "traffic light",
+      "traffic sign"
+    ],
+    "synonym": [
+      "person walking",
+      "cyclist or motorcyclist rider",
+      "automobile sedan",
+      "heavy truck",
+      "public bus",
+      "railway train",
+      "motorbike",
+      "pedal bicycle",
+      "street traffic signal",
+      "roadway traffic sign"
+    ],
+    "descriptive": [
+      "a pedestrian on the road or sidewalk",
+      "a person riding a bicycle or motorcycle",
+      "a passenger car driving on the road",
+      "a commercial truck or lorry on the road",
+      "a city bus or coach in traffic",
+      "a train or tram on railway tracks",
+      "a motorcycle on the street",
+      "a bicycle in road traffic",
+      "an illuminated traffic light signal",
+      "a roadside traffic warning or regulatory sign"
+    ]
+  },
+  "coco_to_canonical": {
+    "person": "pedestrian",
+    "bicycle": "bicycle",
+    "car": "car",
+    "motorcycle": "motorcycle",
+    "bus": "bus",
+    "train": "train",
+    "truck": "truck",
+    "traffic light": "traffic light",
+    "stop sign": "traffic sign"
+  },
+  "dawn_to_canonical": {
+    "person": "pedestrian",
+    "bicycle": "bicycle",
+    "car": "car",
+    "motorcycle": "motorcycle",
+    "bus": "bus",
+    "truck": "truck"
+  }
+}

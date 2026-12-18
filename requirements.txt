@@ -1,0 +1,9 @@
+# Core evaluation, calibration, conformal risk control, and plotting dependencies.
+# Install CUDA PyTorch separately if running GPU inference locally:
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0
+torchvision==0.26.0
+matplotlib==3.11.2
+numpy==2.5.2
+tqdm==4.70.1
+pillow==12.3.0

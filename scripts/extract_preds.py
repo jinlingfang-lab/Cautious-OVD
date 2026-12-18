@@ -1,0 +1,220 @@
+"""Offline single-pass prediction, quality-feature, and matching cache extractor.
+
+Runs a frozen detector once on a dataset split (optionally under a synthetic
+high-resolution corruption and/or across 3 prompt templates), and stores
+predictions, GT matches, and 7D image-quality statistics into .jsonl.gz or .parquet.
+"""
+
+import argparse
+import gzip
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np
+import torch
+from PIL import Image
+from tqdm import tqdm
+
+from src.corruptions import CORRUPTIONS, corrupt
+from src.data.bdd100k import parse_bdd100k_labels
+from src.data.dawn import parse_dawn_dataset
+from src.data.schema import ImageRecord, load_prompt_config
+from src.data.splits import build_bdd_splits
+from src.detectors import build_detector
+from src.matching import box_iou, match_image_detections
+from src.quality import extract_quality_features
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Extract offline OVD prediction cache.")
+    parser.add_argument(
+        "--detector",
+        choices=["yolo-world-s", "yolo-world-l", "grounding-dino-t", "yolo11s"],
+        required=True,
+    )
+    parser.add_argument("--dataset", choices=["bdd100k", "dawn"], required=True)
+    parser.add_argument("--data-dir", type=str, required=True)
+    parser.add_argument(
+        "--split",
+        choices=[
+            "cal_clean",
+            "test_id_clear_day",
+            "test_shift_night",
+            "test_shift_rain",
+            "test_shift_fog_snow",
+            "all_dawn",
+        ],
+        default="test_id_clear_day",
+    )
+    parser.add_argument("--prompt-config", type=str, default="configs/prompts.json")
+    parser.add_argument("--prompt-set", choices=["canonical", "synonym", "descriptive"], default="canonical")
+    parser.add_argument("--prompt-ensemble", action="store_true", help="Run all 3 prompt sets for M5 consistency.")
+    parser.add_argument("--corruption", choices=list(CORRUPTIONS.keys()), default=None)
+    parser.add_argument("--severity", type=int, default=0)
+    parser.add_argument("--iou-threshold", type=float, default=0.5)
+    parser.add_argument("--conf-threshold", type=float, default=0.01)
+    parser.add_argument("--cal-size", type=int, default=2000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-images", type=int, default=None)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--out", type=str, required=True)
+    return parser.parse_args()
+
+
+def _load_records(args: argparse.Namespace, cfg: dict) -> list[ImageRecord]:
+    data_root = Path(args.data_dir)
+    class_to_id = cfg["class_to_id"]
+    if args.dataset == "dawn":
+        return parse_dawn_dataset(data_root, class_to_id)
+
+    train_json = data_root / "labels" / "bdd100k_labels_images_train.json"
+    val_json = data_root / "labels" / "bdd100k_labels_images_val.json"
+    train_recs = (
+        parse_bdd100k_labels(train_json, data_root / "images" / "100k" / "train", class_to_id)
+        if train_json.exists()
+        else []
+    )
+    val_recs = parse_bdd100k_labels(val_json, data_root / "images" / "100k" / "val", class_to_id)
+    splits = build_bdd_splits(train_recs, val_recs, cal_size=args.cal_size, seed=args.seed)
+    return splits[args.split]
+
+
+def _pil_to_tensor(img: Image.Image) -> torch.Tensor:
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+
+
+def _tensor_to_pil(x: torch.Tensor) -> Image.Image:
+    arr = (x.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+    return Image.fromarray(arr)
+
+
+def _prompt_consistency(primary, alt_results: list) -> tuple[np.ndarray, np.ndarray]:
+    n = len(primary.boxes)
+    if n == 0 or not alt_results:
+        return np.zeros(n, dtype=np.float32), np.ones(n, dtype=np.float32)
+    score_matrix = [primary.scores.astype(np.float32)]
+    agree_counts = np.ones(n, dtype=np.float32)
+    for alt in alt_results:
+        alt_scores = np.zeros(n, dtype=np.float32)
+        if len(alt.boxes) > 0:
+            ious = box_iou(primary.boxes, alt.boxes)
+            for i in range(n):
+                cls_mask = alt.class_ids == primary.class_ids[i]
+                if not np.any(cls_mask):
+                    continue
+                valid_ious = np.where(cls_mask, ious[i], -1.0)
+                best_j = int(np.argmax(valid_ious))
+                if valid_ious[best_j] >= 0.5:
+                    alt_scores[i] = float(alt.scores[best_j])
+                    agree_counts[i] += 1.0
+        score_matrix.append(alt_scores)
+    stacked = np.stack(score_matrix, axis=1)
+    return stacked.std(axis=1).astype(np.float32), (agree_counts / float(1 + len(alt_results))).astype(np.float32)
+
+
+def _write_cache(rows: list[dict], out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix == ".parquet":
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.Table.from_pylist(rows)
+        pq.write_table(table, out_path)
+        return
+
+    with gzip.open(out_path, "wt", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_prompt_config(args.prompt_config)
+    records = _load_records(args, cfg)
+    if args.max_images is not None:
+        records = records[: args.max_images]
+
+    detector = build_detector(
+        args.detector,
+        device=args.device,
+        conf_threshold=args.conf_threshold,
+        coco_to_canonical=cfg["coco_to_canonical"],
+        canonical_to_id=cfg["class_to_id"],
+    )
+    primary_prompts = cfg["prompt_sets"][args.prompt_set]
+    alt_prompt_sets = [
+        prompts for name, prompts in cfg["prompt_sets"].items() if name != args.prompt_set
+    ]
+
+    rows: list[dict] = []
+    for idx, rec in enumerate(tqdm(records, desc=f"extract {args.detector} [{args.split}]")):
+        with Image.open(rec.path) as raw_im:
+            rgb_im = raw_im.convert("RGB")
+        tensor_chw = _pil_to_tensor(rgb_im)
+        if args.corruption and args.severity > 0:
+            corrupted = corrupt(
+                tensor_chw.unsqueeze(0), args.corruption, args.severity, seed=args.seed + idx
+            )[0]
+            tensor_chw = corrupted
+            rgb_im = _tensor_to_pil(tensor_chw)
+
+        quality = extract_quality_features(tensor_chw).tolist()
+        primary = detector.predict(rgb_im, primary_prompts)
+        alt_results = (
+            [detector.predict(rgb_im, p) for p in alt_prompt_sets]
+            if args.prompt_ensemble
+            else []
+        )
+        p_std, p_agree = _prompt_consistency(primary, alt_results)
+
+        gt_boxes = np.asarray(rec.boxes, dtype=np.float32).reshape(-1, 4)
+        gt_classes = np.asarray(rec.class_ids, dtype=np.int64).reshape(-1)
+        matched = match_image_detections(
+            primary.boxes,
+            primary.scores,
+            primary.class_ids,
+            gt_boxes,
+            gt_classes,
+            image_wh=(rgb_im.width, rgb_im.height),
+            iou_threshold=args.iou_threshold,
+        )
+
+        rows.append(
+            {
+                "image_id": rec.image_id,
+                "dataset": rec.dataset,
+                "weather": rec.weather,
+                "timeofday": rec.timeofday,
+                "width": int(rgb_im.width),
+                "height": int(rgb_im.height),
+                "quality": quality,
+                "boxes": primary.boxes.tolist(),
+                "scores": primary.scores.tolist(),
+                "class_ids": primary.class_ids.tolist(),
+                "is_tp": matched["is_tp"].tolist(),
+                "matched_iou": matched["matched_iou"].tolist(),
+                "scale_bucket": matched["scale_bucket"].tolist(),
+                "norm_area": matched["norm_area"].tolist(),
+                "aspect_ratio": matched["aspect_ratio"].tolist(),
+                "center_dist": matched["center_dist"].tolist(),
+                "prompt_score_std": p_std.tolist(),
+                "prompt_iou_agree": p_agree.tolist(),
+                "gt_classes": gt_classes.tolist(),
+                "gt_matched_scores": matched["gt_matched_scores"].tolist(),
+                "gt_matched_pred_idx": matched["gt_matched_pred_idx"].tolist(),
+            }
+        )
+
+    out_path = Path(args.out)
+    _write_cache(rows, out_path)
+    print(f"Saved {len(rows)} image caches to {out_path}")
+
+
+if __name__ == "__main__":
+    main()

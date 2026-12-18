@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment (kept outside the repo)
+.venv/
+venv/
+
+# Data, caches, checkpoints, and outputs
+/data/
+/caches/
+/outputs*/
+*.log
+*.pt
+*.pth
+*.parquet
+*.jsonl.gz
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

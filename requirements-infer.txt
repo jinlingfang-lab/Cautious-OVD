@@ -1,0 +1,6 @@
+# Optional dependencies for running detector inference and writing Parquet caches
+# (used during one-time feature/prediction extraction on local GPU or Colab L4).
+ultralytics>=8.3.0
+transformers>=4.46.0
+timm>=1.0.0
+pyarrow>=18.0.0
