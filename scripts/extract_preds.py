@@ -21,7 +21,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from src.corruptions import CORRUPTIONS, corrupt
-from src.data.bdd100k import parse_bdd100k_labels
+from src.data.bdd100k import parse_bdd100k_labels, resolve_bdd_paths
 from src.data.dawn import parse_dawn_dataset
 from src.data.schema import ImageRecord, load_prompt_config
 from src.data.splits import build_bdd_splits
@@ -72,14 +72,16 @@ def _load_records(args: argparse.Namespace, cfg: dict) -> list[ImageRecord]:
     if args.dataset == "dawn":
         return parse_dawn_dataset(data_root, class_to_id)
 
-    train_json = data_root / "labels" / "bdd100k_labels_images_train.json"
-    val_json = data_root / "labels" / "bdd100k_labels_images_val.json"
+    train_json, train_img_dir = resolve_bdd_paths(data_root, "train")
+    val_json, val_img_dir = resolve_bdd_paths(data_root, "val")
+    if val_json is None or val_img_dir is None:
+        raise FileNotFoundError(f"Could not locate BDD100K val labels/images under {data_root}")
     train_recs = (
-        parse_bdd100k_labels(train_json, data_root / "images" / "100k" / "train", class_to_id)
-        if train_json.exists()
+        parse_bdd100k_labels(train_json, train_img_dir, class_to_id)
+        if train_json is not None and train_img_dir is not None
         else []
     )
-    val_recs = parse_bdd100k_labels(val_json, data_root / "images" / "100k" / "val", class_to_id)
+    val_recs = parse_bdd100k_labels(val_json, val_img_dir, class_to_id)
     splits = build_bdd_splits(train_recs, val_recs, cal_size=args.cal_size, seed=args.seed)
     return splits[args.split]
 

@@ -31,6 +31,23 @@ def _resolve_image_size(img_path: Path, default_size: tuple[int, int]) -> tuple[
     return default_size
 
 
+def resolve_bdd_paths(data_root: str | Path, split: str) -> tuple[Path | None, Path | None]:
+    """Auto-discover (label_json_path, images_dir) across common BDD100K directory layouts."""
+    root = Path(data_root)
+    candidates = [
+        # Layout A: Myszz/BDD100k zip structure (<split>/annotations/bdd100k_labels_images_<split>.json)
+        (root / split / "annotations" / f"bdd100k_labels_images_{split}.json", root / split / "images"),
+        # Layout B: official legacy structure
+        (root / "labels" / f"bdd100k_labels_images_{split}.json", root / "images" / "100k" / split),
+        # Layout C: det_20 structure
+        (root / "labels" / "det_20" / f"det_{split}.json", root / "images" / "100k" / split),
+    ]
+    for lbl_path, img_dir in candidates:
+        if lbl_path.exists() and img_dir.exists():
+            return lbl_path, img_dir
+    return None, None
+
+
 def parse_bdd100k_labels(
     label_json_path: str | Path,
     images_dir: str | Path,

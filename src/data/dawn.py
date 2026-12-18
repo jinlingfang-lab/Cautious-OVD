@@ -12,10 +12,13 @@ _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 _DAWN_VOC_SYNONYMS = {
     "person": "pedestrian",
     "pedestrian": "pedestrian",
+    "rider": "rider",
     "bicycle": "bicycle",
+    "bike": "bicycle",
     "car": "car",
     "motorcycle": "motorcycle",
     "motorbike": "motorcycle",
+    "motor": "motorcycle",
     "bus": "bus",
     "truck": "truck",
 }
@@ -113,14 +116,21 @@ def parse_dawn_dataset(
 
         xml_candidates = [
             img_path.with_suffix(".xml"),
-            img_path.parent.parent / "Annotations" / f"{img_path.stem}.xml",
             img_path.parent / "Annotations" / f"{img_path.stem}.xml",
+            img_path.parent.parent / "Annotations" / f"{img_path.stem}.xml",
         ]
         txt_candidates = [
             img_path.with_suffix(".txt"),
-            img_path.parent.parent / "labels" / f"{img_path.stem}.txt",
             img_path.parent / "labels" / f"{img_path.stem}.txt",
+            img_path.parent.parent / "labels" / f"{img_path.stem}.txt",
         ]
+        for sibling in sorted(img_path.parent.iterdir()):
+            if sibling.is_dir():
+                lname = sibling.name.lower()
+                if "pascal_voc" in lname or lname == "xml":
+                    xml_candidates.append(sibling / f"{img_path.stem}.xml")
+                elif "yolo" in lname:
+                    txt_candidates.append(sibling / f"{img_path.stem}.txt")
 
         boxes: list[list[float]] = []
         class_ids: list[int] = []
