@@ -135,6 +135,18 @@ def _write_cache(rows: list[dict], out_path: Path) -> None:
             handle.write(json.dumps(row) + "\n")
 
 
+def _load_image_for_record(
+    rec: ImageRecord, idx: int, corruption: str | None, severity: int, seed: int
+) -> tuple[Image.Image, torch.Tensor]:
+    with Image.open(rec.path) as raw_im:
+        rgb_im = raw_im.convert("RGB")
+    tensor_chw = _pil_to_tensor(rgb_im)
+    if corruption and severity > 0:
+        tensor_chw = corrupt(tensor_chw.unsqueeze(0), corruption, severity, seed=seed + idx)[0]
+        rgb_im = _tensor_to_pil(tensor_chw)
+    return rgb_im, tensor_chw
+
+
 def main() -> None:
     args = parse_args()
     cfg = load_prompt_config(args.prompt_config)
@@ -150,30 +162,43 @@ def main() -> None:
         canonical_to_id=cfg["class_to_id"],
     )
     primary_prompts = cfg["prompt_sets"][args.prompt_set]
-    alt_prompt_sets = [
-        prompts for name, prompts in cfg["prompt_sets"].items() if name != args.prompt_set
-    ]
+    use_ensemble = bool(args.prompt_ensemble and args.detector != "yolo11s")
+    alt_prompt_sets = (
+        [prompts for name, prompts in cfg["prompt_sets"].items() if name != args.prompt_set]
+        if use_ensemble
+        else []
+    )
+
+    # Outer loop over prompt sets ensures set_classes() runs once per template, not per image.
+    qualities: list[list[float]] = []
+    img_sizes: list[tuple[int, int]] = []
+    primary_results = []
+    for idx, rec in enumerate(tqdm(records, desc=f"extract {args.detector} [{args.split}]")):
+        rgb_im, tensor_chw = _load_image_for_record(
+            rec, idx, args.corruption, args.severity, args.seed
+        )
+        qualities.append(extract_quality_features(tensor_chw).tolist())
+        img_sizes.append((rgb_im.width, rgb_im.height))
+        primary_results.append(detector.predict(rgb_im, primary_prompts))
+
+    alt_results_per_set = []
+    for alt_idx, alt_prompts in enumerate(alt_prompt_sets, start=1):
+        per_img = []
+        for idx, rec in enumerate(
+            tqdm(records, desc=f"prompt-ens {alt_idx}/{len(alt_prompt_sets)} [{args.split}]")
+        ):
+            rgb_im, _ = _load_image_for_record(
+                rec, idx, args.corruption, args.severity, args.seed
+            )
+            per_img.append(detector.predict(rgb_im, alt_prompts))
+        alt_results_per_set.append(per_img)
 
     rows: list[dict] = []
-    for idx, rec in enumerate(tqdm(records, desc=f"extract {args.detector} [{args.split}]")):
-        with Image.open(rec.path) as raw_im:
-            rgb_im = raw_im.convert("RGB")
-        tensor_chw = _pil_to_tensor(rgb_im)
-        if args.corruption and args.severity > 0:
-            corrupted = corrupt(
-                tensor_chw.unsqueeze(0), args.corruption, args.severity, seed=args.seed + idx
-            )[0]
-            tensor_chw = corrupted
-            rgb_im = _tensor_to_pil(tensor_chw)
-
-        quality = extract_quality_features(tensor_chw).tolist()
-        primary = detector.predict(rgb_im, primary_prompts)
-        alt_results = (
-            [detector.predict(rgb_im, p) for p in alt_prompt_sets]
-            if args.prompt_ensemble
-            else []
-        )
+    for idx, rec in enumerate(records):
+        primary = primary_results[idx]
+        alt_results = [alt_set[idx] for alt_set in alt_results_per_set]
         p_std, p_agree = _prompt_consistency(primary, alt_results)
+        w, h = img_sizes[idx]
 
         gt_boxes = np.asarray(rec.boxes, dtype=np.float32).reshape(-1, 4)
         gt_classes = np.asarray(rec.class_ids, dtype=np.int64).reshape(-1)
@@ -183,7 +208,7 @@ def main() -> None:
             primary.class_ids,
             gt_boxes,
             gt_classes,
-            image_wh=(rgb_im.width, rgb_im.height),
+            image_wh=(w, h),
             iou_threshold=args.iou_threshold,
         )
 
@@ -193,9 +218,9 @@ def main() -> None:
                 "dataset": rec.dataset,
                 "weather": rec.weather,
                 "timeofday": rec.timeofday,
-                "width": int(rgb_im.width),
-                "height": int(rgb_im.height),
-                "quality": quality,
+                "width": int(w),
+                "height": int(h),
+                "quality": qualities[idx],
                 "boxes": primary.boxes.tolist(),
                 "scores": primary.scores.tolist(),
                 "class_ids": primary.class_ids.tolist(),
