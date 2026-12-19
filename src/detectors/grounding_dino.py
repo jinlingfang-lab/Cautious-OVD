@@ -51,9 +51,7 @@ class GroundingDINODetector(BaseDetector):
         return self.predict_batch([image], prompts)[0]
 
     @torch.no_grad()
-    def predict_batch(self, images: list[Image.Image], prompts: list[str]) -> list[DetectionResult]:
-        if not images:
-            return []
+    def _predict_batch_impl(self, images: list[Image.Image], prompts: list[str]) -> list[DetectionResult]:
         text_prompt = ". ".join(p.strip().lower() for p in prompts) + "."
         inputs = self.processor(
             images=images,
@@ -113,3 +111,16 @@ class GroundingDINODetector(BaseDetector):
                     )
                 )
         return results
+
+    @torch.no_grad()
+    def predict_batch(self, images: list[Image.Image], prompts: list[str]) -> list[DetectionResult]:
+        if not images:
+            return []
+        try:
+            return self._predict_batch_impl(images, prompts)
+        except RuntimeError:
+            if len(images) == 1:
+                raise
+            if self._use_amp:
+                torch.cuda.empty_cache()
+            return [self._predict_batch_impl([im], prompts)[0] for im in images]
