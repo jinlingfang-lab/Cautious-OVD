@@ -61,6 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cal-size", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-images", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None, help="Inference batch size (default: 8 for grounding-dino-t, 1 otherwise).")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--out", type=str, required=True)
     return parser.parse_args()
@@ -169,28 +170,44 @@ def main() -> None:
         else []
     )
 
+    batch_size = args.batch_size if args.batch_size is not None else (8 if args.detector == "grounding-dino-t" else 1)
+    batch_size = max(1, int(batch_size))
+
     # Outer loop over prompt sets ensures set_classes() runs once per template, not per image.
     qualities: list[list[float]] = []
     img_sizes: list[tuple[int, int]] = []
     primary_results = []
-    for idx, rec in enumerate(tqdm(records, desc=f"extract {args.detector} [{args.split}]")):
-        rgb_im, tensor_chw = _load_image_for_record(
-            rec, idx, args.corruption, args.severity, args.seed
-        )
-        qualities.append(extract_quality_features(tensor_chw).tolist())
-        img_sizes.append((rgb_im.width, rgb_im.height))
-        primary_results.append(detector.predict(rgb_im, primary_prompts))
+    with tqdm(total=len(records), desc=f"extract {args.detector} [{args.split}] bs={batch_size}") as pbar:
+        for start in range(0, len(records), batch_size):
+            batch_recs = records[start : start + batch_size]
+            batch_imgs = []
+            for offset, rec in enumerate(batch_recs):
+                rgb_im, tensor_chw = _load_image_for_record(
+                    rec, start + offset, args.corruption, args.severity, args.seed
+                )
+                qualities.append(extract_quality_features(tensor_chw).tolist())
+                img_sizes.append((rgb_im.width, rgb_im.height))
+                batch_imgs.append(rgb_im)
+            primary_results.extend(detector.predict_batch(batch_imgs, primary_prompts))
+            pbar.update(len(batch_recs))
 
     alt_results_per_set = []
     for alt_idx, alt_prompts in enumerate(alt_prompt_sets, start=1):
         per_img = []
-        for idx, rec in enumerate(
-            tqdm(records, desc=f"prompt-ens {alt_idx}/{len(alt_prompt_sets)} [{args.split}]")
-        ):
-            rgb_im, _ = _load_image_for_record(
-                rec, idx, args.corruption, args.severity, args.seed
-            )
-            per_img.append(detector.predict(rgb_im, alt_prompts))
+        with tqdm(
+            total=len(records),
+            desc=f"prompt-ens {alt_idx}/{len(alt_prompt_sets)} [{args.split}] bs={batch_size}",
+        ) as pbar:
+            for start in range(0, len(records), batch_size):
+                batch_recs = records[start : start + batch_size]
+                batch_imgs = [
+                    _load_image_for_record(
+                        rec, start + offset, args.corruption, args.severity, args.seed
+                    )[0]
+                    for offset, rec in enumerate(batch_recs)
+                ]
+                per_img.extend(detector.predict_batch(batch_imgs, alt_prompts))
+                pbar.update(len(batch_recs))
         alt_results_per_set.append(per_img)
 
     rows: list[dict] = []

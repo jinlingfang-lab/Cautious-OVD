@@ -22,3 +22,6 @@ class BaseDetector:
 
     def predict(self, image: Image.Image, prompts: list[str]) -> DetectionResult:
         raise NotImplementedError
+
+    def predict_batch(self, images: list[Image.Image], prompts: list[str]) -> list[DetectionResult]:
+        return [self.predict(image, prompts) for image in images]
