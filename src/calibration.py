@@ -1,4 +1,4 @@
-"""Zero-retrain post-hoc detection calibrators (M0 through M6 + M_iso).
+"""Zero-retrain post-hoc detection calibrators (M0 through M6 + M_iso + M_kuppers).
 
 All calibrators expose a common .fit(records) / .predict(records) interface and
 operate strictly on cached predictions + geometric/quality features fitted on cal_fit.
@@ -109,6 +109,24 @@ def _extract_scale_matrix(records: dict[str, np.ndarray]) -> np.ndarray:
     log_ar = np.log(np.clip(records["aspect_ratio"], 1e-3, 1e3))
     center_d = np.asarray(records["center_dist"], dtype=np.float64)
     return np.column_stack([logit_s, log_area, log_ar, center_d])
+
+
+def _extract_kuppers_matrix(records: dict[str, np.ndarray]) -> np.ndarray:
+    logit_s = safe_logit(records["scores"])
+    if all(k in records for k in ("box_cx", "box_cy", "box_w", "box_h")):
+        cx = np.asarray(records["box_cx"], dtype=np.float64)
+        cy = np.asarray(records["box_cy"], dtype=np.float64)
+        w = np.asarray(records["box_w"], dtype=np.float64)
+        h = np.asarray(records["box_h"], dtype=np.float64)
+    else:
+        area = np.clip(np.asarray(records["norm_area"], dtype=np.float64), 1e-6, 1.0)
+        ar = np.clip(np.asarray(records["aspect_ratio"], dtype=np.float64), 1e-3, 1e3)
+        w = np.clip(np.sqrt(area * ar), 0.0, 1.0)
+        h = np.clip(np.sqrt(area / ar), 0.0, 1.0)
+        cd = np.asarray(records["center_dist"], dtype=np.float64)
+        cx = np.clip(0.5 + cd / np.sqrt(2.0), 0.0, 1.0)
+        cy = np.full_like(cx, 0.5)
+    return np.column_stack([logit_s, cx, cy, w, h])
 
 
 class RawCalibrator:
@@ -361,10 +379,30 @@ class IsotonicCalibrator:
         return np.clip(np.interp(x, self._knots_x, self._knots_y), 0.0, 1.0)
 
 
+class KuppersBoxGeometryCalibrator:
+    """M_kuppers: Küppers et al. (CVPRW 2020) multivariate logistic on [logit(s), cx, cy, w, h]."""
+
+    name = "M_kuppers_box"
+
+    def __init__(self, l2: float = 1e-4):
+        self.l2 = l2
+        self._params = None
+
+    def fit(self, records: dict[str, np.ndarray]) -> "KuppersBoxGeometryCalibrator":
+        x = _extract_kuppers_matrix(records)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        self._params = _fit_logistic(x, y, l2=self.l2)
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        return _predict_logistic(_extract_kuppers_matrix(records), self._params)
+
+
 CALIBRATORS = {
     "M0": RawCalibrator,
     "M1": PlattCalibrator,
     "M_iso": IsotonicCalibrator,
+    "M_kuppers": KuppersBoxGeometryCalibrator,
     "M2": ClasswisePlattCalibrator,
     "M3": ScaleAwareCalibrator,
     "M4": ScaleQualityCalibrator,

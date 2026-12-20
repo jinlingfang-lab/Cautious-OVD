@@ -1,6 +1,6 @@
 """Local benchmark runner over cached predictions (or --synthetic-demo).
 
-Evaluates calibrators M0-M6 + M_iso and conformal controllers C0-C4 with a strict
+Evaluates calibrators M0-M6 + M_iso + M_kuppers and conformal controllers C0-C4 with a strict
 scene-disjoint split inside cal_clean (cal_fit for calibrators, cal_crc for CRC),
 producing summary.json, tables.md, and publication figures.
 """
@@ -50,7 +50,7 @@ from src.visualize import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run M0-M6 + M_iso calibration and C0-C4 conformal benchmark.")
+    parser = argparse.ArgumentParser(description="Run M0-M6 + M_iso + M_kuppers calibration and C0-C4 conformal benchmark.")
     parser.add_argument("--cache-dir", type=str, default=None, help="Directory with <split>.jsonl.gz/.parquet files.")
     parser.add_argument("--synthetic-demo", action="store_true", help="Run full pipeline on synthetic shifted caches.")
     parser.add_argument("--output-dir", type=str, required=True)
@@ -132,6 +132,22 @@ def _generate_synthetic_domain(
             gt_matched_idx[g_i] = p_i
             gt_matched_scores[g_i] = float(raw_scores[p_i])
 
+        img_w, img_h = 1280.0, 720.0
+        w_px = np.clip(np.sqrt(norm_area * img_w * img_h * aspect_ratio), 2.0, img_w)
+        h_px = np.clip(np.sqrt(norm_area * img_w * img_h / aspect_ratio), 2.0, img_h)
+        angles = rng.uniform(0.0, 2.0 * np.pi, size=n_det)
+        diag = np.hypot(img_w, img_h)
+        cx_px = np.clip(0.5 * img_w + center_dist * diag * 0.5 * np.cos(angles), 0.5 * w_px, img_w - 0.5 * w_px)
+        cy_px = np.clip(0.5 * img_h + center_dist * diag * 0.5 * np.sin(angles), 0.5 * h_px, img_h - 0.5 * h_px)
+        boxes = np.column_stack(
+            [
+                cx_px - 0.5 * w_px,
+                cy_px - 0.5 * h_px,
+                cx_px + 0.5 * w_px,
+                cy_px + 0.5 * h_px,
+            ]
+        ).astype(np.float32)
+
         rows.append(
             {
                 "image_id": f"syn_{blur_penalty:.1f}_{i:05d}.jpg",
@@ -141,7 +157,7 @@ def _generate_synthetic_domain(
                 "width": 1280,
                 "height": 720,
                 "quality": q.tolist(),
-                "boxes": np.zeros((n_det, 4), dtype=np.float32).tolist(),
+                "boxes": boxes.tolist(),
                 "scores": raw_scores.tolist(),
                 "class_ids": class_ids.tolist(),
                 "is_tp": is_tp.tolist(),
@@ -188,6 +204,7 @@ def _flatten_split(rows: list[dict]) -> dict[str, np.ndarray]:
         "prompt_iou_agree",
     ]
     out: dict[str, list] = {k: [] for k in fields}
+    box_geom: dict[str, list] = {k: [] for k in ("box_cx", "box_cy", "box_w", "box_h")}
     q_list = []
     offsets = []
     cursor = 0
@@ -199,6 +216,13 @@ def _flatten_split(rows: list[dict]) -> dict[str, np.ndarray]:
             for k in fields:
                 if k in row:
                     out[k].append(np.asarray(row[k]))
+            w_img = max(float(row.get("width", 1.0)), 1.0)
+            h_img = max(float(row.get("height", 1.0)), 1.0)
+            boxes = np.asarray(row.get("boxes", np.zeros((n, 4))), dtype=np.float64).reshape(n, 4)
+            box_geom["box_cx"].append(np.clip(0.5 * (boxes[:, 0] + boxes[:, 2]) / w_img, 0.0, 1.0))
+            box_geom["box_cy"].append(np.clip(0.5 * (boxes[:, 1] + boxes[:, 3]) / h_img, 0.0, 1.0))
+            box_geom["box_w"].append(np.clip((boxes[:, 2] - boxes[:, 0]) / w_img, 0.0, 1.0))
+            box_geom["box_h"].append(np.clip((boxes[:, 3] - boxes[:, 1]) / h_img, 0.0, 1.0))
             q_row = np.asarray(row["quality"], dtype=np.float32)
             q_list.append(np.repeat(q_row[None, :], n, axis=0))
 
@@ -206,6 +230,8 @@ def _flatten_split(rows: list[dict]) -> dict[str, np.ndarray]:
     for k, chunks in out.items():
         if chunks:
             packed[k] = np.concatenate(chunks, axis=0)
+    for k, chunks in box_geom.items():
+        packed[k] = np.concatenate(chunks, axis=0) if chunks else np.zeros(0, dtype=np.float64)
     packed["quality"] = np.vstack(q_list) if q_list else np.zeros((0, 7), dtype=np.float32)
     packed["_offsets"] = np.asarray(offsets, dtype=np.int64)
     return packed

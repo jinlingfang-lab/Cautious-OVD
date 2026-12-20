@@ -47,7 +47,7 @@ DOMAIN_LABELS = {
     "test_shift_fog_snow": "Fog/Snow",
     "all_dawn": "DAWN",
 }
-CALIBRATOR_ORDER = ["M0", "M1", "M_iso", "M2", "M3", "M4", "M5", "M6"]
+CALIBRATOR_ORDER = ["M0", "M1", "M_iso", "M_kuppers", "M2", "M3", "M4", "M5", "M6"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--outputs-dir", type=str, default="outputs")
     parser.add_argument("--safety-dir", type=str, default="outputs_safety")
     parser.add_argument("--out-dir", type=str, default="outputs/paper")
+    parser.add_argument(
+        "--multiseed-json",
+        type=str,
+        default=None,
+        help="Optional path to multiseed_stability.json (auto-detects <out-dir>/multiseed_stability.json).",
+    )
     return parser.parse_args()
 
 
@@ -93,7 +99,83 @@ def _tex_escape(text: str) -> str:
     return text.replace("_", "\\_").replace("%", "\\%").replace("&", "\\&")
 
 
-def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str:
+def _fmt_ms(stat: dict[str, float], digits: int = 4) -> str:
+    return f"{stat['mean']:.{digits}f}±{stat['std']:.{digits}f}"
+
+
+def _build_multiseed_markdown(ms_data: dict) -> str:
+    seeds = ms_data["seeds"]
+    lines = [
+        "",
+        f"### Table 2c: {len(seeds)}-Seed Disjoint Calibration Split Stability (mean ± sample std `ddof=1`, seeds `{seeds}`)",
+        "> Note: Disjoint scene-key-grouped 50/50 `cal_fit / cal_crc` splits across `cal_clean`. `ΔNLL < 0` counts seeds where paired image-averaged `M6 − M1 < 0`.",
+        "",
+        "| Detector | ID 2D-ECE (M1 / M_kuppers / M3 / M6) | ID NLL (M1 / M_kuppers / M6) | Shift AUROC (M1 / M_kuppers / M6) | ID C2 FPPI | Night C2 FNR | Night C3 FNR / FPPI | ΔNLL<0 (ID/Night) |",
+        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for det in DETECTORS:
+        d = ms_data["detectors"][det]
+        cal = d["calibration"]
+        id_c2 = d["conformal"]["test_id_clear_day"]["C2"]
+        ni_c2 = d["conformal"]["test_shift_night"]["C2"]
+        ni_c3 = d["conformal"]["test_shift_night"]["C3"]
+        dn = d["paired_delta_nll"]
+        lines.append(
+            f"| {DETECTOR_LABELS[det]} | "
+            f"{_fmt_ms(cal['M1']['id_2d_ece'])} / {_fmt_ms(cal['M_kuppers']['id_2d_ece'])} / {_fmt_ms(cal['M3']['id_2d_ece'])} / {_fmt_ms(cal['M6']['id_2d_ece'])} | "
+            f"{_fmt_ms(cal['M1']['id_nll'])} / {_fmt_ms(cal['M_kuppers']['id_nll'])} / {_fmt_ms(cal['M6']['id_nll'])} | "
+            f"{_fmt_ms(cal['M1']['shift_auroc'])} / {_fmt_ms(cal['M_kuppers']['shift_auroc'])} / {_fmt_ms(cal['M6']['shift_auroc'])} | "
+            f"{_fmt_ms(id_c2['fppi'], 2)} | {_fmt_ms(ni_c2['fnr'])} | "
+            f"{_fmt_ms(ni_c3['fnr'])} / {_fmt_ms(ni_c3['fppi'], 2)} | "
+            f"{dn['id_neg_count']}/{dn['n_seeds']} / {dn['night_neg_count']}/{dn['n_seeds']} |"
+        )
+    return "\n".join(lines)
+
+
+def _build_multiseed_latex(ms_data: dict) -> str:
+    seeds = ms_data["seeds"]
+    seed_str = ", ".join(str(s) for s in seeds)
+    lines = [
+        "",
+        "\\begin{table*}[t]",
+        "\\centering",
+        "\\scriptsize",
+        f"\\caption{{{len(seeds)}-seed disjoint calibration split stability (mean $\\pm$ sample std, $\\mathrm{{ddof}}=1$; scene-key-grouped seeds $\\{{{seed_str}\\}}$).}}",
+        "\\label{tab:multiseed}",
+        "\\begin{tabular}{lccccccc}",
+        "\\toprule",
+        "Detector & ID 2D-ECE (M1/M\\_kup./M3/M6) & ID NLL (M1/M\\_kup./M6) & Shift AUROC (M1/M\\_kup./M6) & ID C2 FPPI & Night C2 FNR & Night C3 (FNR/FPPI) & $\\Delta$NLL$<$0 (ID/N) \\\\",
+        "\\midrule",
+    ]
+    for det in DETECTORS:
+        d = ms_data["detectors"][det]
+        cal = d["calibration"]
+        id_c2 = d["conformal"]["test_id_clear_day"]["C2"]
+        ni_c2 = d["conformal"]["test_shift_night"]["C2"]
+        ni_c3 = d["conformal"]["test_shift_night"]["C3"]
+        dn = d["paired_delta_nll"]
+
+        def _pm(stat: dict[str, float], dg: int = 4) -> str:
+            return f"{stat['mean']:.{dg}f}$\\pm${stat['std']:.{dg}f}"
+
+        lines.append(
+            f"{_tex_escape(DETECTOR_LABELS[det])} & "
+            f"{_pm(cal['M1']['id_2d_ece'])}/{_pm(cal['M_kuppers']['id_2d_ece'])}/{_pm(cal['M3']['id_2d_ece'])}/{_pm(cal['M6']['id_2d_ece'])} & "
+            f"{_pm(cal['M1']['id_nll'])}/{_pm(cal['M_kuppers']['id_nll'])}/{_pm(cal['M6']['id_nll'])} & "
+            f"{_pm(cal['M1']['shift_auroc'])}/{_pm(cal['M_kuppers']['shift_auroc'])}/{_pm(cal['M6']['shift_auroc'])} & "
+            f"{_pm(id_c2['fppi'], 2)} & {_pm(ni_c2['fnr'])} & "
+            f"{_pm(ni_c3['fnr'])}/{_pm(ni_c3['fppi'], 2)} & "
+            f"{dn['id_neg_count']}/{dn['n_seeds']} / {dn['night_neg_count']}/{dn['n_seeds']} \\\\"
+        )
+    lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
+    return "\n".join(lines)
+
+
+def _build_markdown(
+    all_data: dict[str, dict],
+    safety_data: dict[str, dict],
+    ms_data: dict | None = None,
+) -> str:
     sample = next(iter(all_data.values()))
     alpha = float(sample["alpha"])
     cal_fit_n = int(sample.get("cal_fit_images", 0))
@@ -130,7 +212,9 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
 
     lines.extend([
         "",
-        "## Table 2: Calibration Ablation Ladder (M0–M6 + M_iso, equal 10-bin ECE)",
+        "## Table 2: Calibration Ablation Ladder (M0–M6 + M_iso + M_kuppers, equal 10-bin ECE)",
+        "> Note: `M_kuppers` implements Küppers et al. (CVPRW 2020) multivariate logistic calibration on `[logit(s), cx, cy, w, h]` (normalized by image width/height, identical `l2=1e-4` solver).",
+        "",
         "| Detector | Cal | ID D-ECE | ID 2D-ECE | ID NLL | ID AUROC | Shift D-ECE | Shift 2D-ECE | Shift NLL | Shift AUROC | ID S / M / L ECE |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ])
@@ -273,10 +357,17 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
                 f"{c1_str} | {c2_str} | {c3_str} |"
             )
 
+    if ms_data is not None:
+        lines.append(_build_multiseed_markdown(ms_data))
+
     return "\n".join(lines) + "\n"
 
 
-def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str:
+def _build_latex(
+    all_data: dict[str, dict],
+    safety_data: dict[str, dict],
+    ms_data: dict | None = None,
+) -> str:
     sample = next(iter(all_data.values()))
     alpha = float(sample["alpha"])
     ece_bins = int(sample.get("ece_bins", 10))
@@ -316,7 +407,7 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Calibration ablation ladder (M0--M6 + M\\_iso, equal {ece_bins}-bin ECE) on ID clear daytime and mean across four shifted domains.}}",
+        f"\\caption{{Calibration ablation ladder (M0--M6 + M\\_iso + M\\_kuppers, equal {ece_bins}-bin ECE) on ID clear daytime and mean across four shifted domains. M\\_kuppers implements K\\\"uppers et al. (CVPRW 2020) multivariate logistic calibration on $[\\mathrm{{logit}}(s), c_x, c_y, w, h]$.}}",
         "\\label{tab:ablation}",
         "\\begin{tabular}{llccccccccc}",
         "\\toprule",
@@ -443,18 +534,21 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             t.append("\\midrule")
     t.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
 
+    if ms_data is not None:
+        t.append(_build_multiseed_latex(ms_data))
+
     return "\n".join(t)
 
 
 def _plot_fig1_scale_miscalibration(all_data: dict[str, dict], out_path: Path) -> None:
-    models = ["M0", "M1", "M_iso", "M3", "M6"]
-    model_labels = ["M0", "M1", "M_iso", "M3", "M6"]
+    models = ["M0", "M1", "M_iso", "M_kuppers", "M3", "M6"]
+    model_labels = ["M0", "M1", "M_iso", "M_kuppers", "M3", "M6"]
     scales = ["small", "medium", "large"]
     scale_colors = ["#d1495b", "#4a6fa5", "#2a9d8f"]
     x = np.arange(len(models))
     width = 0.25
 
-    fig, axes = plt.subplots(2, 2, figsize=(10.8, 7.6), sharey=False)
+    fig, axes = plt.subplots(2, 2, figsize=(11.8, 7.8), sharey=False)
     for ax, det in zip(axes.flat, DETECTORS):
         id_cals = all_data[det]["calibration"]["test_id_clear_day"]["calibrators"]
         for s_idx, sc_name in enumerate(scales):
@@ -468,6 +562,7 @@ def _plot_fig1_scale_miscalibration(all_data: dict[str, dict], out_path: Path) -
             )
         ax.set_title(DETECTOR_LABELS[det], fontweight="bold")
         ax.set_xticks(x, model_labels)
+        ax.tick_params(axis="x", labelsize=8.5)
         ax.set_ylabel("10-bin D-ECE (lower is better)")
         ax.grid(axis="y", alpha=0.25)
 
@@ -630,8 +725,15 @@ def main() -> None:
     all_data = _load_summaries(Path(args.outputs_dir))
     safety_data = _load_summaries(Path(args.safety_dir))
 
-    (out_dir / "paper_tables.md").write_text(_build_markdown(all_data, safety_data), encoding="utf-8")
-    (out_dir / "paper_tables.tex").write_text(_build_latex(all_data, safety_data), encoding="utf-8")
+    ms_path = Path(args.multiseed_json) if args.multiseed_json else (out_dir / "multiseed_stability.json")
+    ms_data = json.loads(ms_path.read_text(encoding="utf-8")) if ms_path.exists() else None
+
+    (out_dir / "paper_tables.md").write_text(
+        _build_markdown(all_data, safety_data, ms_data=ms_data), encoding="utf-8"
+    )
+    (out_dir / "paper_tables.tex").write_text(
+        _build_latex(all_data, safety_data, ms_data=ms_data), encoding="utf-8"
+    )
 
     _plot_fig1_scale_miscalibration(all_data, out_dir / "fig1_scale_miscalibration.png")
     _plot_fig2_crc_shift_control(all_data, out_dir / "fig2_crc_shift_control.png")

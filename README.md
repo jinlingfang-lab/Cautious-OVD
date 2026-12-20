@@ -21,7 +21,7 @@ Without retraining detector backbones, `cautious-ovd` investigates three researc
 ## Experimental Design (Strict Disjoint Calibration Split)
 
 All models are evaluated on **disjoint splits** (`assert_disjoint_splits`). Critically, `cal_clean` (`N=2,000`) is **further split into two disjoint halves** (`split_calibration_rows`, zero `image_id` or `scene_key` overlap — `948` vs. `942` scene keys across `1,000 / 1,000` images; note this is `image-disjoint + scene_key-disjoint`, not full video-sequence grouping):
-- **`cal_fit` (`1,000` images):** fits calibrators `M1–M6` and `M_iso`.
+- **`cal_fit` (`1,000` images):** fits calibrators `M1–M6`, `M_iso`, and `M_kuppers`.
 - **`cal_crc` (`1,000` images):** fits conformal thresholds `C0–C4` and `C3` source quality statistics.
 
 | Split | Source | Images | GT Boxes | Role |
@@ -39,12 +39,12 @@ This is an **empirical & diagnostic study** (not a novel detector architecture).
 
 | Component | Primary Top-Venue Anchor | Exact Scope in `cautious-ovd` |
 | --- | --- | --- |
-| **Under-shift calibration audit** | **Ovadia et al. (NeurIPS 2019)** [2] & **Guo et al. (ICML 2017)** [1]; metric def. **Küppers et al. (CVPRW 2020)** [3] | ID-fitted calibrators evaluated across real weather shifts using greedy `IoU >= 0.5` matching, equal `10`-bin `D-ECE`, joint `2D-ECE` (`10×3`), `NLL`, `Ranking-AUROC`, and paired image-level bootstrap `ΔNLL`. |
+| **Under-shift calibration audit** | **Ovadia et al. (NeurIPS 2019)** [2] & **Guo et al. (ICML 2017)** [1]; metric & baseline **Küppers et al. (CVPRW 2020)** [3] | ID-fitted calibrators (incl. faithful **`M_kuppers`** `[logit(s), cx, cy, w, h]`) evaluated across real weather shifts using greedy `IoU >= 0.5` matching, equal `10`-bin `D-ECE`, joint `2D-ECE` (`10×3`), `NLL`, `Ranking-AUROC`, and paired image-level bootstrap `ΔNLL`. |
 | **Downstream risk control** | **Angelopoulos et al. (ICLR 2024)** [5] *(detection FNR setup: Andéol et al. [6])* | Strictly disjoint `cal_fit` / `cal_crc` **Split CRC** on monotone image-level FNR (`alpha = 0.10`), comparing raw `C1` vs. calibrated `C2` (with full unconditional recall ceilings in Table 3b). |
 | **Benchmarks & OVD backbones** | **BDD100K (CVPR 2020)** [9], **YOLO-World (CVPR 2024)** [7], **Grounding DINO (ECCV 2024)** [8] | `YOLO-World v2-S/L` (CNN OVD), `Grounding DINO Swin-T` (Transformer OVD, `positive_map` decoding padded to 256 logits + `batched_nms(0.70, max_det=300)`), and closed-set anchor `YOLO11s` across BDD100K + cross-dataset **DAWN** [10]. |
 | **Supplementary ablations & shift sensitivity** | *Controls & heuristics (not core claims)* | `M_iso` (pure-NumPy PAVA 1D isotonic), `M2 / M4 / M5` (step-wise feature ablations; `z`-clipped `[-3, 3]` non-score covariates), `C0` (fixed 90% coverage on `M6`), `C4` (Mondrian per-class Split CRC), and **transductive** `C3` (quality density-ratio heuristic inspired by **Tibshirani et al., NeurIPS 2019** [4], clipped `[0.1, 10.0]`). |
 
-**Core Calibrator Progression:** `M0` raw → `M1` global Platt [1] → `M3` box-geometry (`logit + log(norm_area) + log(aspect) + center_dist` [3]) → `M6` full covariates (`M3` + `z`-clipped 7D image quality + multi-prompt consistency + per-class intercepts). Full `M0–M6 + M_iso` ladder lives in `outputs/paper/paper_tables.md` Table 2.
+**Core Calibrator Progression:** `M0` raw → `M1` global Platt [1] → **`M_kuppers`** faithful box-geometry logistic (`[logit(s), cx, cy, w, h]` [3]) → `M3` area/aspect/center-distance (`logit + log(norm_area) + log(aspect) + center_dist`) → `M6` full covariates (`M3` + `z`-clipped 7D image quality + multi-prompt consistency + per-class intercepts). Full `M0–M6 + M_iso + M_kuppers` ladder lives in `outputs/paper/paper_tables.md` Table 2.
 
 ## Main Results (Post-Audit Disjoint Split)
 
@@ -65,7 +65,7 @@ This is an **empirical & diagnostic study** (not a novel detector architecture).
 | YOLO11s (Closed) | Night | 0.1961 | 0.0712 / 0.0712 / 0.8486 | 0.0124 / 0.0214 / 0.8486 | **0.0062** / **0.0197** / 0.3217 | 0.0181 / 0.0209 / **0.3110** / **0.8639** |
 | YOLO11s (Closed) | DAWN | 0.5341 | 0.0750 / 0.0760 / 0.9099 | 0.0191 / **0.0221** / 0.9099 | 0.0197 / 0.0222 / 0.3296 | **0.0186** / 0.0391 / **0.3295** / **0.9109** |
 
-**Table note:** **Bold** = best among the four **displayed columns** (`M0`, `M1`, `M_iso`, `M6`); see `outputs/paper/paper_tables.md` Table 2 for the full `M0–M6 + M_iso` ladder.
+**Table note:** **Bold** = best among the four **displayed columns** (`M0`, `M1`, `M_iso`, `M6`); see `outputs/paper/paper_tables.md` Table 2 for the full `M0–M6 + M_iso + M_kuppers` ladder and Table 2c for 5-seed split stability.
 
 **Paired image-level bootstrap `ΔNLL (M6 − M1)` on ID Clear (image-averaged, box-unweighted; negative favors `M6`; bootstrap resamples images only, excluding calibrator training variance):** `YOLO-World-S`: `-0.0577 [-0.0608, -0.0546]`; `YOLO-World-L`: `-0.0891 [-0.0936, -0.0847]`; `Grounding DINO-T`: `-0.0292 [-0.0303, -0.0283]`; `YOLO11s`: `-0.0345 [-0.0371, -0.0320]`. All four CIs are strictly negative on ID Clear and Night.
 
@@ -92,10 +92,23 @@ This is an **empirical & diagnostic study** (not a novel detector architecture).
 ![Box FDR and FPPI tradeoff across domains](assets/fig3_fdr_fppi_tradeoff.png)
 ![FNR-FPPI risk tradeoff curves with C0-C3 operating points](assets/fig4_fnr_fppi_curve.png)
 
+### 3. 5-Seed Disjoint Split Stability (`mean ± sample std`, `ddof=1`, seeds `[42, 0, 1, 2, 3]`)
+
+To rule out single-seed split artifacts, `scripts/run_multiseed_stability.py` re-runs five disjoint scene-key-grouped 50/50 `cal_fit / cal_crc` splits across all four detectors (full table in `outputs/paper/multiseed_stability.md` and `paper_tables.md` Table 2c):
+
+| Detector | ID 2D-ECE (`M1 / M_kuppers / M3 / M6`) | ID NLL (`M1 / M_kuppers / M6`) | Shift AUROC (`M1 / M_kuppers / M6`) | ID C2 FPPI | Night C2 FNR | Night C3 FNR / FPPI | `ΔNLL < 0` (ID / Night) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| YOLO-World-S | `0.0494±0.0006` / `0.0221±0.0003` / `0.0198±0.0007` / `0.0225±0.0005` | `0.4318±0.0001` / `0.4121±0.0001` / `0.3776±0.0003` | `0.8408±0.0000` / `0.8453±0.0002` / `0.8705±0.0003` | `6.84±0.16` | `0.1594±0.0198` | `0.0575±0.0112` / `12.63±0.64` | `5/5` / `5/5` |
+| YOLO-World-L | `0.0456±0.0028` / `0.0206±0.0009` / `0.0350±0.0008` / `0.0322±0.0010` | `0.5217±0.0002` / `0.4926±0.0002` / `0.4355±0.0001` | `0.8102±0.0000` / `0.8217±0.0002` / `0.8598±0.0001` | `4.97±0.06` | `0.1550±0.0221` | `0.0625±0.0132` / `6.74±0.46` | `5/5` / `5/5` |
+| Grounding DINO-T | `0.0093±0.0002` / `0.0075±0.0002` / `0.0078±0.0002` / `0.0037±0.0001` | `0.1160±0.0000` / `0.1144±0.0000` / `0.0868±0.0000` | `0.9359±0.0000` / `0.9389±0.0000` / `0.9641±0.0001` | `28.79±0.69` | `0.1565±0.0040` | `0.0642±0.0066` / `63.37±4.76` | `5/5` / `5/5` |
+| YOLO11s (Closed) | `0.0415±0.0003` / `0.0194±0.0002` / `0.0205±0.0004` / `0.0225±0.0005` | `0.3370±0.0000` / `0.3190±0.0001` / `0.3103±0.0001` | `0.8903±0.0000` / `0.8935±0.0001` / `0.8996±0.0002` | `7.23±0.15` | `0.1826±0.0177` | `0.0660±0.0075` / `18.97±0.89` | `5/5` / `5/5` |
+
+All paired image-averaged `ΔNLL(M6 − M1)` signs are negative in **`5/5` seeds** on both ID Clear and Night for all four detectors, and transductive `C3` yields Night conditional `FNR <= 0.10` in **`5/5` seeds** on all four detectors (at `1.6×–2.4×` higher `FPPI`). By contrast, per-class Mondrian `C4` shows noticeably higher split-seed `FPPI` variance on `Grounding DINO-T` (`45.97 ± 7.29` ID, `39.25 ± 7.73` Night) due to rare-class calibration counts.
+
 ## Key Answers & Honest Limitations
 
 - **Answer to RQ1 (Global `D-ECE` hides scale bias):** Even under equal `10`-bin confidence binning, `M1` leaves substantial `2D-ECE` relative to global `D-ECE` on ID Clear (`YOLO-World-S`: `0.0039` vs. `0.0494`; `YOLO-World-L`: `0.0083` vs. `0.0449`; `YOLO11s`: `0.0081` vs. `0.0413`; `Grounding DINO-T`: `0.0023` vs. `0.0093`). Note that `2D-ECE` (`10×3 = 30` cells) is a finer joint partition, so its raw magnitude is not directly subtractable from 10-bin 1D `D-ECE`. Same-granularity 10-bin per-scale ECE after `M1` confirms scale-conditioned bias directly (`Small / Medium / Large`): `YOLO-World-S` `0.0559 / 0.0280 / 0.1001`, `YOLO-World-L` `0.0240 / 0.0316 / 0.1269`, `YOLO11s` `0.0333 / 0.0298 / 0.1032`, `Grounding DINO-T` `0.0082 / 0.0086 / 0.0156`. Raw overconfidence is largest in CNN OVDs (`0.2132–0.3101`) vs. closed-set `YOLO11s` (`0.0927`) and Transformer `Grounding DINO-T` (`0.0629`).
-- **Answer to RQ2 (Nuanced win, not universal):** Compared with `M1` and `M_iso`, `M6` lowers ID `2D-ECE` on all four detectors; across the full `M1–M6` ladder, `M6` is best on `YOLO-World-L` (`0.0319`) and `Grounding DINO-T` (`0.0036`), while `M5`/`M3` are slightly lower on `YOLO-World-S` (`0.0194` vs. `0.0223`) and `YOLO11s` (`0.0203` vs. `0.0219`) — gap `≤ 0.003`. On **ID global `D-ECE`**, `M1` or `M_iso` matches or beats `M6` on **4/4 detectors** (`M1` alone on 3/4; `M_iso` also beats `M6` on `Grounding DINO-T`, `0.0009` vs. `0.0020`). Across shifted domains, `M6` has the highest **shifted `Ranking-AUROC`** on all four detectors (`0.8701 / 0.8598 / 0.9641 / 0.8992`); its **shifted `NLL`** is lowest on `YOLO-World-L` (`0.4652`) and `Grounding DINO-T` (`0.0784`), while class-wise `M2` is lower on `YOLO-World-S` (`0.3908` vs. `0.3966`) and `YOLO11s` (`0.3049` vs. `0.3075`), and `M1`/`M_iso` have lower mean shifted `D-ECE` on 3/4 detectors (`YOLO-World-S/L`, `YOLO11s`).
+- **Answer to RQ2 (Nuanced win, including faithful `M_kuppers` baseline):** Compared with `M1` and `M_iso`, `M6` lowers ID `2D-ECE` on all four detectors; however, adding the faithful **Küppers et al. (CVPRW 2020) `M_kuppers`** baseline (`[logit(s), cx, cy, w, h]`) reveals an important trade-off — on **ID `2D-ECE`**, `M_kuppers` matches or beats `M6` on all three YOLO detectors (`YOLO-World-S`: `0.0221` vs. `0.0223`; `YOLO-World-L`: `0.0202` vs. `0.0319`; `YOLO11s`: `0.0194` vs. `0.0219`) and beats `M3` on 3/4 detectors (`L`, `GDINO`, `YOLO11s`), while `M6` beats `M_kuppers` on Transformer `Grounding DINO-T` (`0.0036` vs. `0.0075`). Across the full `M1–M6 + M_kuppers` ladder, `M6` still achieves the **lowest ID `NLL`**, **highest ID `Ranking-AUROC`**, and **highest shifted `Ranking-AUROC`** on **4/4 detectors** (dominating `M_kuppers` sharply on every detector, e.g., `YOLO-World-L` Shift `AUROC 0.8217 → 0.8598`, Shift `NLL 0.5199 → 0.4652`, confirmed across all `5/5` split seeds). On **ID global `D-ECE`**, `M1`, `M_iso`, or `M_kuppers` matches or beats `M6` on **4/4 detectors** (`M_kuppers`: `S 0.0032`, `L 0.0082`, `GDINO 0.0023`); on **shifted `NLL`**, `M6` is lowest on `YOLO-World-L` (`0.4652`) and `Grounding DINO-T` (`0.0784`), while class-wise `M2` is lower on `YOLO-World-S` (`0.3908` vs. `0.3966`) and `YOLO11s` (`0.3049` vs. `0.3075`), and `M1`/`M_iso` have lower mean shifted `D-ECE` on 3/4 detectors (`YOLO-World-S/L`, `YOLO11s`).
 - **Answer to RQ3 (Explicit FNR ↔ FPPI trade-off, conditional vs. unconditional):**
   - `C0` (90% retention coverage on `M6` scores) achieves the lowest post-proposal `FNR` (`0.0002–0.0145` on ID Clear and Night; `0.0000–0.0166` across all 20 cells) and the **lowest unconditional total missed-object rate** across all four detectors, only by inflating `FPPI` sharply (e.g., `YOLO-World-S` Night: `17.84` vs `C2` `6.66`; `Grounding DINO-T`: degenerate `tau = 0.000`, `FPPI = 254.44`).
   - At `C2`'s ID Clear post-proposal `FNR` of `0.093–0.101` (vs. `C1`'s `0.092–0.105`), `C2 (M6)` cuts false alarms inside every detector vs. raw `C1` (e.g., `YOLO-World-L` `FPPI 7.12 → 4.98`, `Grounding DINO-T` `56.59 → 29.14`).
@@ -105,7 +118,7 @@ This is an **empirical & diagnostic study** (not a novel detector architecture).
   - `yolo-world-l` (`mean_boxes=23.5`): `quality=5.489 ms` + `m6_cal=0.097 ms` + `gate=0.0017 ms` = **`5.588 ms/image`**.
   - `grounding-dino-t` (`mean_boxes=300.0`): `quality=6.241 ms` + `m6_cal=0.156 ms` + `gate=0.0025 ms` = **`6.399 ms/image`**.
   - *(Measured on synthetic `1280×720` frame tensors with real cached box features; excludes offline transductive `C3` batch fitting.)*
-- **Additional Honest Limitations:** (1) `C3` is **transductive** (needs a batch of unlabeled target-domain quality features); (2) `DAWN` safety-critical annotations contain **`pedestrian` only** (zero `rider`/`traffic light`/`traffic sign` GT) and exhibit strong cross-dataset base-rate/resolution shift (`M0 → M1 / M6` increases `2D-ECE` on `DAWN` `pedestrian`); (3) single calibration split seed (`seed = 42`), `image-disjoint + scene_key-disjoint` rather than full video-sequence grouping, so intra-video correlation may affect bootstrap CIs (which also exclude calibrator training variance); (4) `Grounding DINO-T` `pre_cap=1200` + `max_det=300` affects candidate density; (5) `prompt_score_std` records `0` when an alternate prompt misses a box and scales with score magnitude; (6) `scale_bucket` uses COCO absolute pixel-area thresholds, so `DAWN` (widths `254–2667`, heights `161–1950`) differs in scale distribution from `BDD100K` (`1280×720`).
+- **Additional Honest Limitations:** (1) `C3` is **transductive** (needs a batch of unlabeled target-domain quality features); (2) `DAWN` safety-critical annotations contain **`pedestrian` only** (zero `rider`/`traffic light`/`traffic sign` GT) and exhibit strong cross-dataset base-rate/resolution shift (`M0 → M1 / M6` increases `2D-ECE` on `DAWN` `pedestrian`); (3) primary tables report `seed = 42` while 5-seed stability (`[42, 0, 1, 2, 3]`) verifies split robustness; splits are `image-disjoint + scene_key-disjoint` rather than full video-sequence grouping, so intra-video correlation may affect bootstrap CIs (which also exclude calibrator training variance); (4) `Grounding DINO-T` `pre_cap=1200` + `max_det=300` affects candidate density; (5) `prompt_score_std` records `0` when an alternate prompt misses a box and scales with score magnitude; (6) `scale_bucket` uses COCO absolute pixel-area thresholds, so `DAWN` (widths `254–2667`, heights `161–1950`) differs in scale distribution from `BDD100K` (`1280×720`).
 
 ## References
 
@@ -123,14 +136,17 @@ This is an **empirical & diagnostic study** (not a novel detector architecture).
 ## Reproducibility
 
 ```powershell
-# Unit tests (15/15, including disjoint cal_fit/cal_crc, M_iso, Mondrian CRC, unconditional FNR identity, paired bootstrap)
+# Unit tests (17/17, including disjoint cal_fit/cal_crc, M_iso, M_kuppers, multi-seed splits, Mondrian CRC, unconditional FNR identity, paired bootstrap)
 python -m unittest discover -s tests -v
 
-# Local benchmark (disjoint cal_fit/cal_crc, 10-bin ECE, M0-M6 + M_iso, C0-C4)
+# Local benchmark (disjoint cal_fit/cal_crc, 10-bin ECE, M0-M6 + M_iso + M_kuppers, C0-C4)
 python scripts/run_benchmark.py --cache-dir caches/grounding-dino-t --output-dir outputs/grounding-dino-t
 python scripts/run_benchmark.py --cache-dir caches/grounding-dino-t --output-dir outputs_safety/grounding-dino-t --safety-critical-only
 
-# Aggregate 4-detector tables (MD + LaTeX) and 4 figures
+# 5-seed disjoint split stability (mean ± sample std ddof=1)
+python scripts/run_multiseed_stability.py --caches-dir caches --out-dir outputs/paper --seeds 42 0 1 2 3
+
+# Aggregate 4-detector tables (MD + LaTeX, incl. Table 2c if multiseed_stability.json exists) and 4 figures
 python scripts/aggregate_tables.py --outputs-dir outputs --safety-dir outputs_safety --out-dir outputs/paper
 
 # Real-cache 3-stage M6 latency benchmark (RTX 4060 Laptop GPU)

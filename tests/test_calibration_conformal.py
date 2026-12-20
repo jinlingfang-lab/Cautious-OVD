@@ -18,7 +18,7 @@ from src.conformal import (
 from src.data.schema import ImageRecord
 from src.data.splits import assert_disjoint_splits, build_bdd_splits, split_calibration_rows
 from src.detectors.grounding_dino import build_prompt_positive_map
-from src.metrics import binary_nll, detection_ece, paired_image_bootstrap_ci
+from src.metrics import binary_nll, brier_score, detection_ece, failure_auroc, paired_image_bootstrap_ci
 
 
 def _make_record(image_id: str, weather: str = "clear", tod: str = "daytime") -> ImageRecord:
@@ -73,6 +73,7 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
                 - 1.2 * (quality[:, 5] - 0.02) * 10.0
             )
             is_tp = (rng.uniform(size=n) < sigmoid(true_logit)).astype(np.int64)
+            box_rng = np.random.default_rng(99 + n)
             return {
                 "scores": scores,
                 "class_ids": rng.integers(0, 5, size=n),
@@ -82,6 +83,10 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
                 "quality": quality,
                 "prompt_score_std": rng.uniform(0.01, 0.2, size=n),
                 "prompt_iou_agree": rng.uniform(0.3, 1.0, size=n),
+                "box_cx": box_rng.uniform(0.1, 0.9, size=n),
+                "box_cy": box_rng.uniform(0.1, 0.9, size=n),
+                "box_w": np.clip(np.sqrt(norm_area * aspect_ratio), 0.01, 0.9),
+                "box_h": np.clip(np.sqrt(norm_area / aspect_ratio), 0.01, 0.9),
                 "is_tp": is_tp,
             }
 
@@ -263,6 +268,69 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
                 uf = night_ctrl[ckey].get("unconditional_fnr")
                 self.assertIsNotNone(uf)
                 self.assertTrue(np.isfinite(float(uf)))
+
+    def test_kuppers_box_geometry_calibrator(self):
+        rng = np.random.default_rng(2020)
+
+        def make_geom(n: int, include_box: bool = True):
+            raw_logit = rng.normal(0.0, 1.0, size=n)
+            scores = sigmoid(raw_logit)
+            cx = rng.uniform(0.05, 0.95, size=n)
+            cy = rng.uniform(0.05, 0.95, size=n)
+            w = rng.uniform(0.02, 0.45, size=n)
+            h = rng.uniform(0.02, 0.45, size=n)
+            true_logit = 0.7 * raw_logit + 2.8 * (w - 0.22) + 2.2 * (h - 0.22) - 1.8 * (cx - 0.5)
+            is_tp = (rng.uniform(size=n) < sigmoid(true_logit)).astype(np.int64)
+            rec = {
+                "scores": scores,
+                "norm_area": np.clip(w * h, 1e-6, 1.0),
+                "aspect_ratio": np.clip(w / np.clip(h, 1e-4, None), 1e-3, 1e3),
+                "center_dist": np.hypot(cx - 0.5, cy - 0.5),
+                "is_tp": is_tp,
+            }
+            if include_box:
+                rec.update({"box_cx": cx, "box_cy": cy, "box_w": w, "box_h": h})
+            return rec
+
+        tr = make_geom(1200, include_box=True)
+        te = make_geom(1200, include_box=True)
+        m1 = CALIBRATORS["M1"]().fit(tr).predict(te)
+        mk = CALIBRATORS["M_kuppers"]().fit(tr).predict(te)
+        self.assertTrue(np.all(mk >= 0.0) and np.all(mk <= 1.0))
+        self.assertLess(binary_nll(mk, te["is_tp"]), binary_nll(m1, te["is_tp"]))
+        self.assertLess(brier_score(mk, te["is_tp"]), brier_score(m1, te["is_tp"]))
+        self.assertGreater(failure_auroc(mk, te["is_tp"]), failure_auroc(m1, te["is_tp"]))
+        small_mask = te["box_w"] < 0.15
+        large_mask = te["box_w"] > 0.30
+        self.assertLess(
+            detection_ece(mk[small_mask], te["is_tp"][small_mask]),
+            detection_ece(m1[small_mask], te["is_tp"][small_mask]),
+        )
+        self.assertLess(
+            detection_ece(mk[large_mask], te["is_tp"][large_mask]),
+            detection_ece(m1[large_mask], te["is_tp"][large_mask]),
+        )
+
+        # Legacy fallback without explicit box_* keys must stay finite and bounded.
+        tr_fb = make_geom(200, include_box=False)
+        te_fb = make_geom(100, include_box=False)
+        mk_fb = CALIBRATORS["M_kuppers"]().fit(tr_fb).predict(te_fb)
+        self.assertEqual(mk_fb.shape, (100,))
+        self.assertTrue(np.all(np.isfinite(mk_fb)) and np.all(mk_fb >= 0.0) and np.all(mk_fb <= 1.0))
+
+    def test_multiseed_splits_produce_distinct_disjoint_partitions(self):
+        rows = [{"image_id": f"sc{i // 2:02d}-{i:04d}.jpg", "val": i} for i in range(40)]
+        signatures = set()
+        for seed in [42, 0, 1, 2, 3]:
+            fit_r, crc_r = split_calibration_rows(rows, fit_fraction=0.5, seed=seed)
+            fit_ids = frozenset(r["image_id"] for r in fit_r)
+            crc_ids = frozenset(r["image_id"] for r in crc_r)
+            self.assertTrue(fit_ids.isdisjoint(crc_ids))
+            fit_sc = {r["image_id"].split("-")[0] for r in fit_r}
+            crc_sc = {r["image_id"].split("-")[0] for r in crc_r}
+            self.assertTrue(fit_sc.isdisjoint(crc_sc))
+            signatures.add(fit_ids)
+        self.assertGreaterEqual(len(signatures), 4)
 
 
 if __name__ == "__main__":
