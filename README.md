@@ -33,17 +33,18 @@ All models are evaluated on **disjoint splits** (`assert_disjoint_splits`). Crit
 | `test_shift_fog_snow` | BDD100K `val` (`foggy` / `snowy`) | 502 | 9,848 | Real visibility degradation |
 | `all_dawn` | DAWN (`fog`: 300, `rain`: 200, `sand`: 323, `snow`: 204) | 1,027 | 7,845 | Cross-dataset extreme weather (`pedestrian` only for safety subset) |
 
-### Matrix
+### Anchored Top-Venue Protocols vs. Supplementary Analyses
 
-- **Detectors (4 architectures × 6 splits = 24 offline caches):** `YOLO-World v2-S`, `YOLO-World v2-L` (CNN OVD), `Grounding DINO Swin-T` (Transformer OVD, `positive_map` token-span decoding padded to 256 logits + `batched_nms(0.70, max_det=300)`), and closed-set anchor `YOLO11s`.
-- **Calibrators (`M0–M6 + M_iso`):** `M0` raw; `M1` global Platt; `M_iso` pure-NumPy PAVA 1D isotonic regression; `M2` class-wise Platt; `M3` scale-aware (`logit + log(norm_area) + log(aspect) + center_dist`); `M4` `M3` + `z`-clipped (`[-3, 3]`) 7D quality features; `M5` `M4` + multi-prompt consistency (`prompt_score_std`, `prompt_iou_agree`); `M6` `M5` + per-class intercepts.
-- **Metrics:** Equal **`10`-bin** `D-ECE` and `2D-ECE` (`10 conf × 3 scale`), `NLL`, paired image-level bootstrap `ΔNLL (M6−M1)`, and **`Ranking-AUROC`** (TP-vs-FP discrimination, invariant to strictly monotonic 1D scaling such as `M0 → M1`).
-- **Controllers (`C0–C4`, `α = 0.10` post-proposal conditional FNR among matched GT):**
-  - `C0`: Fixed 90% retention-coverage threshold **on `M6`-calibrated scores** (conservative heuristic operating point)
-  - `C1`: Split CRC on raw scores
-  - `C2`: Split CRC on `M6` calibrated scores
-  - `C3`: **Transductive** Quality-Weighted CRC (`QW-CRC`, batch-level unlabeled target quality density-ratio weights clipped to `[0.1, 10.0]`)
-  - `C4`: Class-conditional Mondrian Split CRC on `M6` scores
+This is an **empirical & diagnostic study** (not a novel detector architecture). Rather than inventing an ad-hoc framework, our primary evaluation directly anchors on established **top-venue protocols**, while keeping extra baselines and shift heuristics clearly separated as supplementary ablations:
+
+| Component | Primary Top-Venue Anchor | Exact Scope in `cautious-ovd` |
+| --- | --- | --- |
+| **Under-shift calibration audit** | **Ovadia et al. (NeurIPS 2019)** [2] & **Guo et al. (ICML 2017)** [1]; metric def. **Küppers et al. (CVPRW 2020)** [3] | ID-fitted calibrators evaluated across real weather shifts using greedy `IoU >= 0.5` matching, equal `10`-bin `D-ECE`, joint `2D-ECE` (`10×3`), `NLL`, `Ranking-AUROC`, and paired image-level bootstrap `ΔNLL`. |
+| **Downstream risk control** | **Angelopoulos et al. (ICLR 2024)** [5] *(detection FNR setup: Andéol et al. [6])* | Strictly disjoint `cal_fit` / `cal_crc` **Split CRC** on monotone image-level FNR (`alpha = 0.10`), comparing raw `C1` vs. calibrated `C2` (with full unconditional recall ceilings in Table 3b). |
+| **Benchmarks & OVD backbones** | **BDD100K (CVPR 2020)** [9], **YOLO-World (CVPR 2024)** [7], **Grounding DINO (ECCV 2024)** [8] | `YOLO-World v2-S/L` (CNN OVD), `Grounding DINO Swin-T` (Transformer OVD, `positive_map` decoding padded to 256 logits + `batched_nms(0.70, max_det=300)`), and closed-set anchor `YOLO11s` across BDD100K + cross-dataset **DAWN** [10]. |
+| **Supplementary ablations & shift sensitivity** | *Controls & heuristics (not core claims)* | `M_iso` (pure-NumPy PAVA 1D isotonic), `M2 / M4 / M5` (step-wise feature ablations; `z`-clipped `[-3, 3]` non-score covariates), `C0` (fixed 90% coverage on `M6`), `C4` (Mondrian per-class Split CRC), and **transductive** `C3` (quality density-ratio heuristic inspired by **Tibshirani et al., NeurIPS 2019** [4], clipped `[0.1, 10.0]`). |
+
+**Core Calibrator Progression:** `M0` raw → `M1` global Platt [1] → `M3` box-geometry (`logit + log(norm_area) + log(aspect) + center_dist` [3]) → `M6` full covariates (`M3` + `z`-clipped 7D image quality + multi-prompt consistency + per-class intercepts). Full `M0–M6 + M_iso` ladder lives in `outputs/paper/paper_tables.md` Table 2.
 
 ## Main Results (Post-Audit Disjoint Split)
 
