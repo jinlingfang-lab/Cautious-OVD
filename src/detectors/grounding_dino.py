@@ -111,12 +111,13 @@ class GroundingDINODetector(BaseDetector):
         self._pos_map_cache: dict[tuple[str, ...], torch.Tensor] = {}
 
     def _get_positive_map(
-        self, text_prompt: str, prompts: list[str], sample_ids: torch.Tensor
+        self, text_prompt: str, prompts: list[str], sample_ids: torch.Tensor, target_len: int
     ) -> torch.Tensor:
-        key = tuple(p.strip().lower() for p in prompts)
+        prompt_key = tuple(p.strip().lower() for p in prompts)
         seq_len = int(sample_ids.shape[0])
-        cached = self._pos_map_cache.get(key)
-        if cached is not None and int(cached.shape[1]) == seq_len:
+        cache_key = (prompt_key, seq_len, target_len)
+        cached = self._pos_map_cache.get(cache_key)
+        if cached is not None:
             return cached
 
         tok = self.processor.tokenizer
@@ -135,8 +136,14 @@ class GroundingDINODetector(BaseDetector):
             special_ids=special_ids,
             dot_token_id=dot_id if isinstance(dot_id, int) else None,
         )
+        if pos_np.shape[1] < target_len:
+            padded = np.zeros((pos_np.shape[0], target_len), dtype=np.float32)
+            padded[:, : pos_np.shape[1]] = pos_np
+            pos_np = padded
+        elif pos_np.shape[1] > target_len:
+            pos_np = pos_np[:, :target_len]
         pos_t = torch.from_numpy(pos_np).to(self.device)
-        self._pos_map_cache[key] = pos_t
+        self._pos_map_cache[cache_key] = pos_t
         return pos_t
 
     @torch.no_grad()
@@ -160,7 +167,9 @@ class GroundingDINODetector(BaseDetector):
 
         logits = outputs.logits.float()
         pred_boxes = outputs.pred_boxes.float()
-        positive_map = self._get_positive_map(text_prompt, prompts, inputs.input_ids[0])
+        positive_map = self._get_positive_map(
+            text_prompt, prompts, inputs.input_ids[0], target_len=int(logits.shape[-1])
+        )
         probs = torch.sigmoid(logits)
         # (B, 900, K): mean probability across each prompt's token span
         class_scores = torch.matmul(probs, positive_map.T)
