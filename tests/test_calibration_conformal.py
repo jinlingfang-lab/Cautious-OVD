@@ -1,5 +1,7 @@
 """Unit tests for leak-free splitting, M0-M5 calibration, and C0-C3 conformal risk control."""
 
+import json
+from pathlib import Path
 import unittest
 
 import numpy as np
@@ -228,6 +230,39 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
         ci = paired_image_bootstrap_ci(np.ones(40) * 0.5, np.ones(40) * 0.3, n_resamples=200, seed=7)
         self.assertAlmostEqual(ci["mean"], -0.2, places=6)
         self.assertLess(ci["high"], 0.0)
+
+    def test_unconditional_fnr_identity_and_c4_persistence(self):
+        raw_gt = [np.array([-1.0, 0.2, 0.9])]
+        tau = 0.5
+        rc = float((raw_gt[0] >= 0.0).mean())
+        cond_gt = filter_detectable_gt(raw_gt, conditional=True)
+        self.assertEqual(len(cond_gt[0]), 2)
+
+        fnr_cond = float(image_fnr_at_threshold(cond_gt, tau).mean())
+        fnr_uncond = float(image_fnr_at_threshold(raw_gt, tau).mean())
+        self.assertAlmostEqual(rc, 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(fnr_cond, 0.5, places=6)
+        self.assertAlmostEqual(fnr_uncond, 2.0 / 3.0, places=6)
+        self.assertAlmostEqual(fnr_uncond, 1.0 - rc * (1.0 - fnr_cond), places=6)
+
+        gt_s = [np.array([0.9, 0.2]), np.array([0.8, 0.7])] * 15
+        gt_c = [np.array([0, 1]), np.array([0, 1])] * 15
+        m_crc = MondrianConformalRiskController(alpha=0.10, min_class_images=10).fit(gt_s, gt_c)
+        serialized = {str(k): float(v) for k, v in sorted(m_crc.class_thresholds.items())}
+        self.assertTrue(len(serialized) > 0)
+        self.assertTrue(all(isinstance(k, str) and isinstance(v, float) and np.isfinite(v) for k, v in serialized.items()))
+
+        summary_path = Path("outputs/yolo-world-l/summary.json")
+        if summary_path.exists():
+            data = json.loads(summary_path.read_text(encoding="utf-8"))
+            night_ctrl = data["conformal"]["test_shift_night"]
+            c4_thresholds = night_ctrl["C4_mondrian_crc_M6"].get("class_thresholds", {})
+            self.assertTrue(len(c4_thresholds) > 0)
+            for prefix in ("C0_", "C1_", "C2_", "C3_", "C4_"):
+                ckey = next(k for k in night_ctrl if k.startswith(prefix))
+                uf = night_ctrl[ckey].get("unconditional_fnr")
+                self.assertIsNotNone(uf)
+                self.assertTrue(np.isfinite(float(uf)))
 
 
 if __name__ == "__main__":

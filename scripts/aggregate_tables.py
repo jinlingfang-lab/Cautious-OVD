@@ -172,7 +172,8 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
         f"## Table 3: Post-Proposal Conditional Conformal Risk Control (alpha = {alpha:.2f})",
         "> Note: `C0` applies a 90% retention-coverage threshold on **M6-calibrated scores**. "
         "`C3 (QW-CRC)` is **transductive** (estimates density-ratio weights from bulk unlabeled target-domain quality features). "
-        "`C4` applies class-conditional Mondrian Split CRC on M6 scores. Compare FPPI **within each detector only** (`Grounding DINO-T` has `max_det=300` candidates/image).",
+        "`C4` applies class-conditional Mondrian Split CRC on M6 scores. Compare FPPI **within each detector only** (`Grounding DINO-T` has `max_det=300` candidates/image). "
+        "`*` marks a degenerate near-zero operating point (`tau < 5e-4`, displayed as `0.000`; on `Grounding DINO-T`, `C0` uses `tau = 0.00017` near the 300-box candidate cap with `FPPI 185–258`, `FDR 0.94–0.97`).",
         "",
         "| Detector | Domain | Controller | Tau | FNR [95% CI] | Box FDR | FPPI | Coverage |",
         "| --- | --- | --- | ---: | :---: | ---: | ---: | ---: |",
@@ -191,16 +192,19 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
             for prefix, label in ctrl_specs:
                 ck = _find_ctrl_key(cdict, prefix)
                 cv = cdict[ck]
+                flag = "*" if float(cv["threshold"]) < 5e-4 else ""
                 lines.append(
                     f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {label} | {cv['threshold']:.3f} | "
-                    f"{cv['fnr']:.4f} [{cv['fnr_ci_low']:.4f}, {cv['fnr_ci_high']:.4f}] | "
+                    f"{cv['fnr']:.4f}{flag} [{cv['fnr_ci_low']:.4f}, {cv['fnr_ci_high']:.4f}] | "
                     f"{cv['fdr']:.4f} | {cv['fppi']:.2f} | {cv['coverage']:.3f} |"
                 )
 
     lines.extend([
         "",
-        "### Table 3b: Unconditional Zero-Retrain Detector Recall Ceiling & Total Missed-Object Rate (Unconditional FNR)",
-        "| Detector | Domain | Images | Recall Ceiling (τ→0) | Uncond. FNR_min | Uncond. FNR (C0 / C1 / C2 / C3) |",
+        "### Table 3b: Unconditional Zero-Retrain Detector Recall Ceiling & Total Missed-Object Rate (Unconditional FNR; image-averaged, box-unweighted)",
+        "> Note: Recall ceiling, FNR_min, and unconditional FNR are image-averaged, box-unweighted across images with >=1 GT object (matching Table 3 conditional FNR aggregation).",
+        "",
+        "| Detector | Domain | Images | Recall Ceiling (τ→0) | Uncond. FNR_min | Uncond. FNR (C0 / C1 / C2 / C3 / C4) |",
         "| --- | --- | ---: | ---: | ---: | :---: |",
     ])
     for det in DETECTORS:
@@ -210,13 +214,13 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
             cdict = s["conformal"][dom]
             uf = [
                 float(cdict[_find_ctrl_key(cdict, p)].get("unconditional_fnr", float("nan")))
-                for p in ("C0_", "C1_", "C2_", "C3_")
+                for p in ("C0_", "C1_", "C2_", "C3_", "C4_")
             ]
             lines.append(
                 f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {d_obj.get('num_images', 0)} | "
                 f"{d_obj.get('unconditional_recall_ceiling', float('nan')):.4f} | "
                 f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} | "
-                f"{uf[0]:.4f} / {uf[1]:.4f} / {uf[2]:.4f} / {uf[3]:.4f} |"
+                f"{uf[0]:.4f} / {uf[1]:.4f} / {uf[2]:.4f} / {uf[3]:.4f} / {uf[4]:.4f} |"
             )
 
     lines.extend([
@@ -341,7 +345,7 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Post-proposal conditional Conformal Risk Control ($\\alpha={alpha:.2f}$, matched GT only) across domains. C0 runs on M6 scores; C3 is transductive.}}",
+        f"\\caption{{Post-proposal conditional Conformal Risk Control ($\\alpha={alpha:.2f}$, matched GT only) across domains. C0 runs on M6 scores; C3 is transductive. $*$ marks a degenerate near-zero operating point ($\\tau < 5\\times 10^{{-4}}$, displayed as 0.000; on Grounding DINO-T, C0 uses $\\tau=0.00017$ near the 300-box cap).}}",
         "\\label{tab:conformal}",
         "\\begin{tabular}{lllccccc}",
         "\\toprule",
@@ -362,9 +366,10 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             for prefix, label in ctrl_specs:
                 ck = _find_ctrl_key(cdict, prefix)
                 cv = cdict[ck]
+                flag = "$*$" if float(cv["threshold"]) < 5e-4 else ""
                 t.append(
                     f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(DOMAIN_LABELS[dom])} & {label} & "
-                    f"{cv['threshold']:.3f} & {cv['fnr']:.4f} [{cv['fnr_ci_low']:.4f}, {cv['fnr_ci_high']:.4f}] & "
+                    f"{cv['threshold']:.3f} & {cv['fnr']:.4f}{flag} [{cv['fnr_ci_low']:.4f}, {cv['fnr_ci_high']:.4f}] & "
                     f"{cv['fdr']:.4f} & {cv['fppi']:.2f} & {cv['coverage']:.3f} \\\\"
                 )
         if d_idx < len(DETECTORS) - 1:
@@ -375,11 +380,11 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        "\\caption{Unconditional zero-retrain recall ceiling and total missed-object rate (unconditional FNR) for C0--C3 across all four detectors.}",
+        "\\caption{Unconditional zero-retrain recall ceiling and total missed-object rate (unconditional FNR; image-averaged, box-unweighted) for C0--C4 across all four detectors.}",
         "\\label{tab:uncond_fnr}",
         "\\begin{tabular}{llcccc}",
         "\\toprule",
-        "Detector & Domain & Images & Recall Ceiling ($\\tau\\to 0$) & Uncond. $\\mathrm{FNR}_{\\min}$ & Uncond. FNR (C0/C1/C2/C3) \\\\",
+        "Detector & Domain & Images & Recall Ceiling ($\\tau\\to 0$) & Uncond. $\\mathrm{FNR}_{\\min}$ & Uncond. FNR (C0/C1/C2/C3/C4) \\\\",
         "\\midrule",
     ])
     for d_idx, det in enumerate(DETECTORS):
@@ -389,13 +394,13 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             cdict = s["conformal"][dom]
             uf = [
                 float(cdict[_find_ctrl_key(cdict, p)].get("unconditional_fnr", float("nan")))
-                for p in ("C0_", "C1_", "C2_", "C3_")
+                for p in ("C0_", "C1_", "C2_", "C3_", "C4_")
             ]
             t.append(
                 f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(DOMAIN_LABELS[dom])} & {d_obj.get('num_images', 0)} & "
                 f"{d_obj.get('unconditional_recall_ceiling', float('nan')):.4f} & "
                 f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} & "
-                f"{uf[0]:.4f}/{uf[1]:.4f}/{uf[2]:.4f}/{uf[3]:.4f} \\\\"
+                f"{uf[0]:.4f}/{uf[1]:.4f}/{uf[2]:.4f}/{uf[3]:.4f}/{uf[4]:.4f} \\\\"
             )
         if d_idx < len(DETECTORS) - 1:
             t.append("\\midrule")
@@ -420,6 +425,11 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             ("BDD Mean-Shift", BDD_SHIFT_DOMAINS),
             ("DAWN (ped. only)", ["all_dawn"]),
         ]:
+            c3_tau_zero = any(
+                float(sd["conformal"][d][_find_ctrl_key(sd["conformal"][d], "C3_")]["threshold"]) <= 1e-6
+                for d in dom_list
+            )
+            c3_flag = "$*$" if c3_tau_zero else ""
             t.append(
                 f"{_tex_escape(DETECTOR_LABELS[det])} & {split_label} & "
                 f"{_mean_metric(sd, dom_list, 'M0', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'M0', 'failure_auroc'):.4f} & "
@@ -427,7 +437,7 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
                 f"{_mean_metric(sd, dom_list, 'M6', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'M6', 'failure_auroc'):.4f} & "
                 f"{_mean_conformal(sd, dom_list, 'C1_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C1_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C1_', 'fppi'):.2f} & "
                 f"{_mean_conformal(sd, dom_list, 'C2_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C2_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C2_', 'fppi'):.2f} & "
-                f"{_mean_conformal(sd, dom_list, 'C3_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C3_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C3_', 'fppi'):.2f} \\\\"
+                f"{_mean_conformal(sd, dom_list, 'C3_', 'fnr'):.4f}{c3_flag}/{_mean_conformal(sd, dom_list, 'C3_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C3_', 'fppi'):.2f} \\\\"
             )
         if d_idx < len(DETECTORS) - 1:
             t.append("\\midrule")
