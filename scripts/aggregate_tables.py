@@ -35,6 +35,11 @@ SHIFT_DOMAINS = [
     "test_shift_fog_snow",
     "all_dawn",
 ]
+BDD_SHIFT_DOMAINS = [
+    "test_shift_night",
+    "test_shift_rain",
+    "test_shift_fog_snow",
+]
 DOMAIN_LABELS = {
     "test_id_clear_day": "ID Clear",
     "test_shift_night": "Night",
@@ -42,7 +47,7 @@ DOMAIN_LABELS = {
     "test_shift_fog_snow": "Fog/Snow",
     "all_dawn": "DAWN",
 }
-CALIBRATOR_ORDER = ["M0", "M1", "M2", "M3", "M4", "M5", "M6"]
+CALIBRATOR_ORDER = ["M0", "M1", "M_iso", "M2", "M3", "M4", "M5", "M6"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,7 +75,7 @@ def _find_ctrl_key(ctrl_dict: dict[str, dict], prefix: str) -> str:
     raise KeyError(f"No controller starting with '{prefix}' in {list(ctrl_dict.keys())}")
 
 
-def _mean_metric(summary: dict, domains: list[str], section: str, model_key: str, metric: str) -> float:
+def _mean_metric(summary: dict, domains: list[str], model_key: str, metric: str) -> float:
     vals = [float(summary["calibration"][d]["calibrators"][model_key][metric]) for d in domains]
     return float(np.mean(vals))
 
@@ -89,19 +94,22 @@ def _tex_escape(text: str) -> str:
 
 
 def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str:
-    alpha = float(next(iter(all_data.values()))["alpha"])
+    sample = next(iter(all_data.values()))
+    alpha = float(sample["alpha"])
+    cal_fit_n = int(sample.get("cal_fit_images", 0))
+    cal_crc_n = int(sample.get("cal_crc_images", 0))
+    ece_bins = int(sample.get("ece_bins", 10))
     lines: list[str] = [
-        "# Cautious-OVD: 4-Detector Paper Tables",
+        "# Cautious-OVD: 4-Detector Paper Tables (Post-Audit Disjoint Split)",
         "",
-        f"Target conditional FNR budget: `alpha = {alpha:.2f}`. "
-        "Calibrators `M0` (Raw), `M1` (Global Platt), `M2` (Class Platt), `M3` (Scale), "
-        "`M4` (Scale + z-clipped Quality), `M5` (M4 + Prompt Consistency), "
-        "`M6` (Class + Scale + z-clipped Quality + Prompt Consistency). "
-        "Mean-Shift averages `test_shift_night`, `test_shift_rain`, `test_shift_fog_snow`, and `all_dawn`.",
+        f"Disjoint calibration split: `cal_fit={cal_fit_n}` images (calibrators), `cal_crc={cal_crc_n}` images (CRC thresholds/weights). "
+        f"All `D-ECE` and `2D-ECE` use equal **`{ece_bins}` confidence bins**. "
+        f"Target post-proposal conditional FNR budget: `alpha = {alpha:.2f}` (among detector-matched GT objects; see Table 3b for unconditional recall ceilings). "
+        "`Ranking-AUROC` measures TP-vs-FP discrimination (invariant to monotonic 1D scaling such as `M0 -> M1`).",
         "",
         "## Table 1: Cross-Detector Detection & Calibration Shift Summary",
-        "| Detector | Domain | mAP@50 | M0 (D-ECE / 2D-ECE / AUROC) | M1 (D-ECE / 2D-ECE / AUROC) | M6 (D-ECE / 2D-ECE / NLL / AUROC) |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Detector | Domain | mAP@50 | M0 (D-ECE / 2D-ECE / AUROC) | M1 (D-ECE / 2D-ECE / AUROC) | M_iso (D-ECE / 2D-ECE / NLL) | M6 (D-ECE / 2D-ECE / NLL / AUROC) |",
+        "| --- | --- | ---: | :---: | :---: | :---: | :---: |",
     ]
 
     for det in DETECTORS:
@@ -110,19 +118,21 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
             d_obj = s["calibration"][dom]
             m0 = d_obj["calibrators"]["M0"]
             m1 = d_obj["calibrators"]["M1"]
+            mi = d_obj["calibrators"]["M_iso"]
             m6 = d_obj["calibrators"]["M6"]
             lines.append(
                 f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {d_obj['mAP50']:.4f} | "
                 f"{m0['d_ece']:.4f} / {m0['scale_2d_ece']:.4f} / {m0['failure_auroc']:.4f} | "
                 f"{m1['d_ece']:.4f} / {m1['scale_2d_ece']:.4f} / {m1['failure_auroc']:.4f} | "
+                f"{mi['d_ece']:.4f} / {mi['scale_2d_ece']:.4f} / {mi['nll']:.4f} | "
                 f"{m6['d_ece']:.4f} / {m6['scale_2d_ece']:.4f} / {m6['nll']:.4f} / {m6['failure_auroc']:.4f} |"
             )
 
     lines.extend([
         "",
-        "## Table 2: Calibration Ablation Ladder (M0–M6)",
+        "## Table 2: Calibration Ablation Ladder (M0–M6 + M_iso, equal 10-bin ECE)",
         "| Detector | Cal | ID D-ECE | ID 2D-ECE | ID NLL | ID AUROC | Shift D-ECE | Shift 2D-ECE | Shift NLL | Shift AUROC | ID S / M / L ECE |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ])
     for det in DETECTORS:
         s = all_data[det]
@@ -132,24 +142,45 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
             lines.append(
                 f"| {DETECTOR_LABELS[det]} | {cal} | "
                 f"{id_c['d_ece']:.4f} | {id_c['scale_2d_ece']:.4f} | {id_c['nll']:.4f} | {id_c['failure_auroc']:.4f} | "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'd_ece'):.4f} | "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'scale_2d_ece'):.4f} | "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'nll'):.4f} | "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'failure_auroc'):.4f} | "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'd_ece'):.4f} | "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'scale_2d_ece'):.4f} | "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'nll'):.4f} | "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'failure_auroc'):.4f} | "
                 f"{bs['small']['ece']:.4f} / {bs['medium']['ece']:.4f} / {bs['large']['ece']:.4f} |"
             )
 
     lines.extend([
         "",
-        f"## Table 3: Conditional Conformal Risk Control (alpha = {alpha:.2f})",
+        "### Table 2b: Paired Image-Level Bootstrap ΔNLL (M6 − M1; negative favors M6)",
+        "| Detector | Domain | ΔNLL Mean [95% CI] |",
+        "| --- | --- | :---: |",
+    ])
+    for det in DETECTORS:
+        s = all_data[det]
+        for dom in ["test_id_clear_day", "test_shift_night", "all_dawn"]:
+            ci = s["calibration"][dom].get("paired_nll_m6_vs_m1")
+            if ci:
+                lines.append(
+                    f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | "
+                    f"{ci['mean']:+.4f} [{ci['low']:+.4f}, {ci['high']:+.4f}] |"
+                )
+
+    lines.extend([
+        "",
+        f"## Table 3: Post-Proposal Conditional Conformal Risk Control (alpha = {alpha:.2f})",
+        "> Note: `C0` applies a 90% retention-coverage threshold on **M6-calibrated scores**. "
+        "`C3 (QW-CRC)` is **transductive** (estimates density-ratio weights from bulk unlabeled target-domain quality features). "
+        "`C4` applies class-conditional Mondrian Split CRC on M6 scores. Compare FPPI **within each detector only** (`Grounding DINO-T` has `max_det=300` candidates/image).",
+        "",
         "| Detector | Domain | Controller | Tau | FNR [95% CI] | Box FDR | FPPI | Coverage |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | ---: | :---: | ---: | ---: | ---: |",
     ])
     ctrl_specs = [
-        ("C0_", "C0 Fixed-90%"),
+        ("C0_", "C0 Fixed-90% (M6)"),
         ("C1_", "C1 Split-CRC (Raw)"),
         ("C2_", "C2 Split-CRC (M6)"),
-        ("C3_", "C3 QW-CRC (M6)"),
+        ("C3_", "C3 QW-CRC (M6, trans.)"),
+        ("C4_", "C4 Mondrian-CRC (M6)"),
     ]
     for det in DETECTORS:
         s = all_data[det]
@@ -166,23 +197,43 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
 
     lines.extend([
         "",
+        "### Table 3b: Unconditional Zero-Retrain Detector Recall Ceiling & Minimum Achievable FNR",
+        "| Detector | Domain | Images | Recall Ceiling (τ→0) | Unconditional FNR_min |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ])
+    for det in DETECTORS:
+        s = all_data[det]
+        for dom in DOMAINS:
+            d_obj = s["calibration"][dom]
+            lines.append(
+                f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {d_obj.get('num_images', 0)} | "
+                f"{d_obj.get('unconditional_recall_ceiling', float('nan')):.4f} | "
+                f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} |"
+            )
+
+    lines.extend([
+        "",
         "## Table 4: Safety-Critical Classes (pedestrian, rider, traffic light, traffic sign)",
+        "> Note: `BDD Mean-Shift` averages `Night`, `Rain`, and `Fog/Snow` (all 4 classes present). "
+        "`DAWN` is reported separately because its annotations contain **`pedestrian` only** (0 `rider`/`traffic light`/`traffic sign` GT boxes).",
+        "",
         "| Detector | Split | M0 (2D-ECE / AUROC) | M1 (2D-ECE / AUROC) | M6 (2D-ECE / AUROC) | C1 (FNR / FDR / FPPI) | C2 (FNR / FDR / FPPI) | C3 (FNR / FDR / FPPI) |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for det in DETECTORS:
         sd = safety_data[det]
         for split_label, dom_list in [
             ("ID Clear", ["test_id_clear_day"]),
             ("Night", ["test_shift_night"]),
-            ("Mean-Shift", SHIFT_DOMAINS),
+            ("BDD Mean-Shift", BDD_SHIFT_DOMAINS),
+            ("DAWN (ped. only)", ["all_dawn"]),
         ]:
-            m0_2d = _mean_metric(sd, dom_list, "calibration", "M0", "scale_2d_ece")
-            m0_au = _mean_metric(sd, dom_list, "calibration", "M0", "failure_auroc")
-            m1_2d = _mean_metric(sd, dom_list, "calibration", "M1", "scale_2d_ece")
-            m1_au = _mean_metric(sd, dom_list, "calibration", "M1", "failure_auroc")
-            m6_2d = _mean_metric(sd, dom_list, "calibration", "M6", "scale_2d_ece")
-            m6_au = _mean_metric(sd, dom_list, "calibration", "M6", "failure_auroc")
+            m0_2d = _mean_metric(sd, dom_list, "M0", "scale_2d_ece")
+            m0_au = _mean_metric(sd, dom_list, "M0", "failure_auroc")
+            m1_2d = _mean_metric(sd, dom_list, "M1", "scale_2d_ece")
+            m1_au = _mean_metric(sd, dom_list, "M1", "failure_auroc")
+            m6_2d = _mean_metric(sd, dom_list, "M6", "scale_2d_ece")
+            m6_au = _mean_metric(sd, dom_list, "M6", "failure_auroc")
             c1_str = (
                 f"{_mean_conformal(sd, dom_list, 'C1_', 'fnr'):.4f} / "
                 f"{_mean_conformal(sd, dom_list, 'C1_', 'fdr'):.4f} / "
@@ -208,19 +259,20 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
 
 
 def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str:
-    alpha = float(next(iter(all_data.values()))["alpha"])
+    sample = next(iter(all_data.values()))
+    alpha = float(sample["alpha"])
+    ece_bins = int(sample.get("ece_bins", 10))
     t: list[str] = [
         "% Auto-generated by scripts/aggregate_tables.py — requires \\usepackage{booktabs}",
         "",
-        "% Table 1: Cross-Detector Detection & Calibration Shift Summary",
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        "\\caption{Cross-detector detection performance ($\\mathrm{mAP}_{50}$) and calibration under in-distribution and adverse-weather shift.}",
+        f"\\caption{{Cross-detector $\\mathrm{{mAP}}_{{50}}$ and equal {ece_bins}-bin calibration under ID and adverse-weather shift (disjoint cal\\_fit / cal\\_crc split).}}",
         "\\label{tab:main_shift}",
-        "\\begin{tabular}{llcccc}",
+        "\\begin{tabular}{llccccc}",
         "\\toprule",
-        "Detector & Domain & mAP@50 & M0 (D-ECE / 2D-ECE / AUROC) & M1 (D-ECE / 2D-ECE / AUROC) & M6 (D-ECE / 2D-ECE / NLL / AUROC) \\\\",
+        "Detector & Domain & mAP@50 & M0 (D-ECE/2D/AUROC) & M1 (D-ECE/2D/AUROC) & M\\_iso (D-ECE/2D/NLL) & M6 (D-ECE/2D/NLL/AUROC) \\\\",
         "\\midrule",
     ]
     for d_idx, det in enumerate(DETECTORS):
@@ -229,27 +281,28 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             d_obj = s["calibration"][dom]
             m0 = d_obj["calibrators"]["M0"]
             m1 = d_obj["calibrators"]["M1"]
+            mi = d_obj["calibrators"]["M_iso"]
             m6 = d_obj["calibrators"]["M6"]
             t.append(
                 f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(DOMAIN_LABELS[dom])} & {d_obj['mAP50']:.4f} & "
-                f"{m0['d_ece']:.4f} / {m0['scale_2d_ece']:.4f} / {m0['failure_auroc']:.4f} & "
-                f"{m1['d_ece']:.4f} / {m1['scale_2d_ece']:.4f} / {m1['failure_auroc']:.4f} & "
-                f"{m6['d_ece']:.4f} / {m6['scale_2d_ece']:.4f} / {m6['nll']:.4f} / {m6['failure_auroc']:.4f} \\\\"
+                f"{m0['d_ece']:.4f}/{m0['scale_2d_ece']:.4f}/{m0['failure_auroc']:.4f} & "
+                f"{m1['d_ece']:.4f}/{m1['scale_2d_ece']:.4f}/{m1['failure_auroc']:.4f} & "
+                f"{mi['d_ece']:.4f}/{mi['scale_2d_ece']:.4f}/{mi['nll']:.4f} & "
+                f"{m6['d_ece']:.4f}/{m6['scale_2d_ece']:.4f}/{m6['nll']:.4f}/{m6['failure_auroc']:.4f} \\\\"
             )
         if d_idx < len(DETECTORS) - 1:
             t.append("\\midrule")
     t.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
 
     t.extend([
-        "% Table 2: Calibration Ablation Ladder M0-M6",
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        "\\caption{Calibration ablation ladder (M0--M6) on ID clear daytime and mean across the four shifted domains (Night, Rain, Fog/Snow, DAWN).}",
+        f"\\caption{{Calibration ablation ladder (M0--M6 + M\\_iso, equal {ece_bins}-bin ECE) on ID clear daytime and mean across four shifted domains.}}",
         "\\label{tab:ablation}",
         "\\begin{tabular}{llccccccccc}",
         "\\toprule",
-        "Detector & Cal & ID D-ECE & ID 2D-ECE & ID NLL & ID AUROC & Shift D-ECE & Shift 2D-ECE & Shift NLL & Shift AUROC & ID S / M / L ECE \\\\",
+        "Detector & Cal & ID D-ECE & ID 2D-ECE & ID NLL & ID AUROC & Shift D-ECE & Shift 2D-ECE & Shift NLL & Shift AUROC & ID S/M/L ECE \\\\",
         "\\midrule",
     ])
     for d_idx, det in enumerate(DETECTORS):
@@ -258,24 +311,23 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
             id_c = s["calibration"]["test_id_clear_day"]["calibrators"][cal]
             bs = id_c["by_scale"]
             t.append(
-                f"{_tex_escape(DETECTOR_LABELS[det])} & {cal} & "
+                f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(cal)} & "
                 f"{id_c['d_ece']:.4f} & {id_c['scale_2d_ece']:.4f} & {id_c['nll']:.4f} & {id_c['failure_auroc']:.4f} & "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'd_ece'):.4f} & "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'scale_2d_ece'):.4f} & "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'nll'):.4f} & "
-                f"{_mean_metric(s, SHIFT_DOMAINS, 'calibration', cal, 'failure_auroc'):.4f} & "
-                f"{bs['small']['ece']:.4f} / {bs['medium']['ece']:.4f} / {bs['large']['ece']:.4f} \\\\"
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'd_ece'):.4f} & "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'scale_2d_ece'):.4f} & "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'nll'):.4f} & "
+                f"{_mean_metric(s, SHIFT_DOMAINS, cal, 'failure_auroc'):.4f} & "
+                f"{bs['small']['ece']:.4f}/{bs['medium']['ece']:.4f}/{bs['large']['ece']:.4f} \\\\"
             )
         if d_idx < len(DETECTORS) - 1:
             t.append("\\midrule")
     t.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
 
     t.extend([
-        "% Table 3: Conditional Conformal Risk Control",
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Conditional Conformal Risk Control ($\\alpha={alpha:.2f}$) across domains for all four detectors.}}",
+        f"\\caption{{Post-proposal conditional Conformal Risk Control ($\\alpha={alpha:.2f}$, matched GT only) across domains. C0 runs on M6 scores; C3 is transductive.}}",
         "\\label{tab:conformal}",
         "\\begin{tabular}{lllccccc}",
         "\\toprule",
@@ -283,10 +335,11 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         "\\midrule",
     ])
     ctrl_specs = [
-        ("C0_", "C0 Fixed-90\\%"),
+        ("C0_", "C0 Fixed-90\\% (M6)"),
         ("C1_", "C1 Split-CRC (Raw)"),
         ("C2_", "C2 Split-CRC (M6)"),
-        ("C3_", "C3 QW-CRC (M6)"),
+        ("C3_", "C3 QW-CRC (M6, trans.)"),
+        ("C4_", "C4 Mondrian-CRC (M6)"),
     ]
     for d_idx, det in enumerate(DETECTORS):
         s = all_data[det]
@@ -305,15 +358,14 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
     t.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
 
     t.extend([
-        "% Table 4: Safety-Critical Classes",
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Safety-critical subset (pedestrian, rider, traffic light, traffic sign): calibration and conditional CRC ($\\alpha={alpha:.2f}$).}}",
+        f"\\caption{{Safety-critical subset: BDD Mean-Shift averages Night/Rain/Fog-Snow (all 4 classes); DAWN contains pedestrian only.}}",
         "\\label{tab:safety_critical}",
         "\\begin{tabular}{llcccccc}",
         "\\toprule",
-        "Detector & Split & M0 (2D-ECE/AUROC) & M1 (2D-ECE/AUROC) & M6 (2D-ECE/AUROC) & C1 (FNR/FDR/FPPI) & C2 (FNR/FDR/FPPI) & C3 (FNR/FDR/FPPI) \\\\",
+        "Detector & Split & M0 (2D/AUROC) & M1 (2D/AUROC) & M6 (2D/AUROC) & C1 (FNR/FDR/FPPI) & C2 (FNR/FDR/FPPI) & C3 (FNR/FDR/FPPI) \\\\",
         "\\midrule",
     ])
     for d_idx, det in enumerate(DETECTORS):
@@ -321,13 +373,14 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         for split_label, dom_list in [
             ("ID Clear", ["test_id_clear_day"]),
             ("Night", ["test_shift_night"]),
-            ("Mean-Shift", SHIFT_DOMAINS),
+            ("BDD Mean-Shift", BDD_SHIFT_DOMAINS),
+            ("DAWN (ped. only)", ["all_dawn"]),
         ]:
             t.append(
                 f"{_tex_escape(DETECTOR_LABELS[det])} & {split_label} & "
-                f"{_mean_metric(sd, dom_list, 'calibration', 'M0', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'calibration', 'M0', 'failure_auroc'):.4f} & "
-                f"{_mean_metric(sd, dom_list, 'calibration', 'M1', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'calibration', 'M1', 'failure_auroc'):.4f} & "
-                f"{_mean_metric(sd, dom_list, 'calibration', 'M6', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'calibration', 'M6', 'failure_auroc'):.4f} & "
+                f"{_mean_metric(sd, dom_list, 'M0', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'M0', 'failure_auroc'):.4f} & "
+                f"{_mean_metric(sd, dom_list, 'M1', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'M1', 'failure_auroc'):.4f} & "
+                f"{_mean_metric(sd, dom_list, 'M6', 'scale_2d_ece'):.4f}/{_mean_metric(sd, dom_list, 'M6', 'failure_auroc'):.4f} & "
                 f"{_mean_conformal(sd, dom_list, 'C1_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C1_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C1_', 'fppi'):.2f} & "
                 f"{_mean_conformal(sd, dom_list, 'C2_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C2_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C2_', 'fppi'):.2f} & "
                 f"{_mean_conformal(sd, dom_list, 'C3_', 'fnr'):.4f}/{_mean_conformal(sd, dom_list, 'C3_', 'fdr'):.4f}/{_mean_conformal(sd, dom_list, 'C3_', 'fppi'):.2f} \\\\"
@@ -340,14 +393,14 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
 
 
 def _plot_fig1_scale_miscalibration(all_data: dict[str, dict], out_path: Path) -> None:
-    models = ["M0", "M1", "M3", "M6"]
-    model_labels = ["M0 Raw", "M1 Platt", "M3 Scale", "M6 Full"]
+    models = ["M0", "M1", "M_iso", "M3", "M6"]
+    model_labels = ["M0", "M1", "M_iso", "M3", "M6"]
     scales = ["small", "medium", "large"]
     scale_colors = ["#d1495b", "#4a6fa5", "#2a9d8f"]
     x = np.arange(len(models))
     width = 0.25
 
-    fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.6), sharey=False)
+    fig, axes = plt.subplots(2, 2, figsize=(10.8, 7.6), sharey=False)
     for ax, det in zip(axes.flat, DETECTORS):
         id_cals = all_data[det]["calibration"]["test_id_clear_day"]["calibrators"]
         for s_idx, sc_name in enumerate(scales):
@@ -361,12 +414,12 @@ def _plot_fig1_scale_miscalibration(all_data: dict[str, dict], out_path: Path) -
             )
         ax.set_title(DETECTOR_LABELS[det], fontweight="bold")
         ax.set_xticks(x, model_labels)
-        ax.set_ylabel("D-ECE (lower is better)")
+        ax.set_ylabel("10-bin D-ECE (lower is better)")
         ax.grid(axis="y", alpha=0.25)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 0.995))
-    fig.suptitle("Scale-Stratified Miscalibration (ID Clear Daytime)", y=1.03, fontsize=13, fontweight="bold")
+    fig.suptitle("Scale-Stratified Miscalibration (ID Clear Daytime, 10-bin ECE)", y=1.03, fontsize=13, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.96])
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -377,13 +430,22 @@ def _plot_fig2_crc_shift_control(all_data: dict[str, dict], out_path: Path) -> N
     ctrl_specs = [
         ("C1_", "C1 Split-CRC (Raw)", "#e76f51"),
         ("C2_", "C2 Split-CRC (M6)", "#4a6fa5"),
-        ("C3_", "C3 QW-CRC (M6)", "#2a9d8f"),
+        ("C3_", "C3 QW-CRC (M6, trans.)", "#2a9d8f"),
+        ("C4_", "C4 Mondrian-CRC (M6)", "#6d597a"),
     ]
     x = np.arange(len(DOMAINS))
-    width = 0.25
+    width = 0.20
     dom_labels = [DOMAIN_LABELS[d] for d in DOMAINS]
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.2, 7.8), sharey=True)
+    global_hi = alpha
+    for det in DETECTORS:
+        for dom in DOMAINS:
+            cdict = all_data[det]["conformal"][dom]
+            for prefix, _, _ in ctrl_specs:
+                cv = cdict[_find_ctrl_key(cdict, prefix)]
+                global_hi = max(global_hi, float(cv["fnr_ci_high"]))
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.0), sharey=True)
     for ax, det in zip(axes.flat, DETECTORS):
         for c_idx, (prefix, label, color) in enumerate(ctrl_specs):
             means, err_lo, err_hi = [], [], []
@@ -394,25 +456,27 @@ def _plot_fig2_crc_shift_control(all_data: dict[str, dict], out_path: Path) -> N
                 means.append(m)
                 err_lo.append(max(0.0, m - float(cv["fnr_ci_low"])))
                 err_hi.append(max(0.0, float(cv["fnr_ci_high"]) - m))
+            offset = (c_idx - (len(ctrl_specs) - 1) / 2.0) * width
             ax.bar(
-                x + (c_idx - 1) * width,
+                x + offset,
                 means,
                 width=width,
                 yerr=[err_lo, err_hi],
-                capsize=2.5,
+                capsize=2.0,
                 label=label,
                 color=color,
-                error_kw={"elinewidth": 1.0, "ecolor": "#222222"},
+                error_kw={"elinewidth": 0.9, "ecolor": "#222222"},
             )
         ax.axhline(alpha, color="#d1495b", linestyle="--", linewidth=1.4, label=f"Target α={alpha:.2f}")
         ax.set_title(DETECTOR_LABELS[det], fontweight="bold")
         ax.set_xticks(x, dom_labels, rotation=15, ha="right")
-        ax.set_ylabel("Realized Conditional FNR")
+        ax.set_ylabel("Post-proposal FNR")
+        ax.set_ylim(0.0, global_hi * 1.18)
         ax.grid(axis="y", alpha=0.25)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=4, frameon=False, bbox_to_anchor=(0.5, 0.995))
-    fig.suptitle(f"Conditional Conformal Risk Control Under Shift (Target α = {alpha:.2f})", y=1.03, fontsize=13, fontweight="bold")
+    fig.legend(handles, labels, loc="upper center", ncol=5, frameon=False, bbox_to_anchor=(0.5, 0.995), fontsize=9)
+    fig.suptitle(f"Post-Proposal Conditional FNR Under Shift (Disjoint Split, Target α = {alpha:.2f})", y=1.03, fontsize=13, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.96])
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -422,7 +486,7 @@ def _plot_fig3_fdr_fppi_tradeoff(all_data: dict[str, dict], out_path: Path) -> N
     ctrl_specs = [
         ("C1_", "C1 Split-CRC (Raw)", "#e76f51"),
         ("C2_", "C2 Split-CRC (M6)", "#4a6fa5"),
-        ("C3_", "C3 QW-CRC (M6)", "#2a9d8f"),
+        ("C3_", "C3 QW-CRC (M6, trans.)", "#2a9d8f"),
     ]
     x = np.arange(len(DOMAINS))
     width = 0.25
@@ -432,22 +496,14 @@ def _plot_fig3_fdr_fppi_tradeoff(all_data: dict[str, dict], out_path: Path) -> N
     for ax, det in zip(axes.flat, DETECTORS):
         ax_fppi = ax.twinx()
         for c_idx, (prefix, label, color) in enumerate(ctrl_specs):
-            fdrs = []
-            fppis = []
+            fdrs, fppis = [], []
             for dom in DOMAINS:
                 cdict = all_data[det]["conformal"][dom]
                 cv = cdict[_find_ctrl_key(cdict, prefix)]
                 fdrs.append(float(cv["fdr"]))
                 fppis.append(float(cv["fppi"]))
             offset = (c_idx - 1) * width
-            ax.bar(
-                x + offset,
-                fdrs,
-                width=width,
-                label=f"{label} (FDR)",
-                color=color,
-                alpha=0.85,
-            )
+            ax.bar(x + offset, fdrs, width=width, label=f"{label} (FDR)", color=color, alpha=0.85)
             ax_fppi.plot(
                 x + offset,
                 fppis,
@@ -458,19 +514,56 @@ def _plot_fig3_fdr_fppi_tradeoff(all_data: dict[str, dict], out_path: Path) -> N
                 color=color,
                 markeredgecolor="#111111",
                 markeredgewidth=0.6,
-                label=f"{label} (FPPI)",
             )
         ax.set_title(DETECTOR_LABELS[det], fontweight="bold")
         ax.set_xticks(x, dom_labels, rotation=15, ha="right")
         ax.set_ylabel("Box FDR (bars)")
         ax.set_ylim(0.0, 1.0)
         ax.grid(axis="y", alpha=0.25)
-        ax_fppi.set_ylabel("FPPI (dashed lines)")
+        ax_fppi.set_ylabel("FPPI (dashed; within-detector)")
 
     h1, l1 = axes[0, 0].get_legend_handles_labels()
     fig.legend(h1, l1, loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 0.995))
-    fig.suptitle("False Discovery Rate (Bars) and FPPI (Lines) Across Domains", y=1.03, fontsize=13, fontweight="bold")
+    fig.suptitle("Box FDR (Bars) and FPPI (Lines) Across Domains", y=1.03, fontsize=13, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.95])
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _plot_fig4_fnr_fppi_curve(all_data: dict[str, dict], out_path: Path) -> None:
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.0))
+    for ax, det in zip(axes.flat, DETECTORS):
+        for dom, ls, dom_tag in [("test_id_clear_day", "-", "ID"), ("test_shift_night", "--", "Night")]:
+            cdict = all_data[det]["conformal"][dom]
+            rc = cdict.get("_risk_curve")
+            if not rc:
+                continue
+            ax.plot(rc["raw"]["fnr"], rc["raw"]["fppi"], linestyle=ls, color="#e76f51", linewidth=1.6, label=f"Raw ({dom_tag})")
+            ax.plot(rc["cal"]["fnr"], rc["cal"]["fppi"], linestyle=ls, color="#4a6fa5", linewidth=1.6, label=f"M6 ({dom_tag})")
+
+            if dom == "test_id_clear_day":
+                for prefix, marker, color, mlabel in [
+                    ("C0_", "s", "#6c757d", "C0"),
+                    ("C1_", "o", "#e76f51", "C1"),
+                    ("C2_", "^", "#4a6fa5", "C2"),
+                ]:
+                    cv = cdict[_find_ctrl_key(cdict, prefix)]
+                    ax.scatter([cv["fnr"]], [cv["fppi"]], marker=marker, s=55, color=color, edgecolor="#111111", zorder=5, label=f"{mlabel} (ID)")
+            else:
+                cv3 = cdict[_find_ctrl_key(cdict, "C3_")]
+                ax.scatter([cv3["fnr"]], [cv3["fppi"]], marker="*", s=110, color="#2a9d8f", edgecolor="#111111", zorder=6, label="C3 (Night)")
+
+        ax.axvline(float(all_data[det]["alpha"]), color="#d1495b", linestyle=":", linewidth=1.2)
+        ax.set_title(DETECTOR_LABELS[det], fontweight="bold")
+        ax.set_xlabel("Post-proposal FNR (lower is better)")
+        ax.set_ylabel("FPPI (lower is better)")
+        ax.grid(alpha=0.25)
+        ax.set_xlim(0.0, 0.55)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=4, frameon=False, bbox_to_anchor=(0.5, 1.005), fontsize=8.5)
+    fig.suptitle("FNR–FPPI Risk Trade-off Curves (Raw vs. M6; Operating Points C0–C3)", y=1.05, fontsize=13, fontweight="bold")
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -489,7 +582,8 @@ def main() -> None:
     _plot_fig1_scale_miscalibration(all_data, out_dir / "fig1_scale_miscalibration.png")
     _plot_fig2_crc_shift_control(all_data, out_dir / "fig2_crc_shift_control.png")
     _plot_fig3_fdr_fppi_tradeoff(all_data, out_dir / "fig3_fdr_fppi_tradeoff.png")
-    print(f"Aggregated 4-detector tables and figures written to {out_dir}")
+    _plot_fig4_fnr_fppi_curve(all_data, out_dir / "fig4_fnr_fppi_curve.png")
+    print(f"Aggregated 4-detector tables and 4 figures written to {out_dir}")
 
 
 if __name__ == "__main__":

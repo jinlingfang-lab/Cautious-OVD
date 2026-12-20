@@ -23,6 +23,7 @@ _DAWN_VOC_SYNONYMS = {
     "truck": "truck",
 }
 
+# Fallback COCO class-index mapping used only when Pascal VOC XML labels are absent.
 _DAWN_YOLO_ID_TO_NAME = {
     0: "person",
     1: "bicycle",
@@ -152,7 +153,7 @@ def parse_dawn_dataset(
                 height=int(height),
                 dataset="dawn",
                 weather=weather,
-                timeofday="daytime",
+                timeofday="daytime",  # DAWN has weather tags only; placeholder for schema compatibility
                 boxes=boxes,
                 class_ids=class_ids,
                 occluded=[False] * len(boxes),

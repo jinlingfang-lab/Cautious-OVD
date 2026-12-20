@@ -1,4 +1,4 @@
-"""Conformal Risk Control (CRC) and Quality-Weighted Shift-Aware CRC (C0–C3)."""
+"""Conformal Risk Control (CRC), Quality-Weighted CRC, and Mondrian CRC (C0–C4)."""
 
 import numpy as np
 import torch
@@ -62,7 +62,11 @@ def fppi_at_threshold(
 def filter_detectable_gt(
     gt_matched_scores_list: list[np.ndarray], conditional: bool = True
 ) -> list[np.ndarray]:
-    """Filter matched GT arrays, optionally keeping only detectable objects (score >= 0)."""
+    """Filter matched GT arrays, optionally keeping only matched/detectable objects (score >= 0).
+
+    When conditional=True, the resulting risk estimand is *post-proposal FNR among
+    detector-matched GT objects* (not unconditional total recall miss rate).
+    """
     if not conditional:
         return [np.asarray(g, dtype=np.float64) for g in gt_matched_scores_list]
     out = []
@@ -88,7 +92,7 @@ def retention_coverage_at_threshold(
 class FixedThresholdSelector:
     """C0: heuristic validation threshold targeting fixed detection retention coverage."""
 
-    name = "C0_fixed_coverage"
+    name = "C0_fixed_cov90"
 
     def __init__(self, target_coverage: float = 0.90):
         self.target_coverage = target_coverage
@@ -178,7 +182,11 @@ def _estimate_quality_density_ratio(
 
 
 class QualityWeightedCRC:
-    """C3: Unlabeled image-quality-weighted Shift-Aware Conformal Risk Control."""
+    """C3: Transductive batch-level quality-weighted CRC heuristic.
+
+    Estimates density ratios w(q) = p_target(q) / p_cal(q) from unlabeled target-domain
+    image-quality statistics in bulk and clips weights to [min_weight, max_weight].
+    """
 
     name = "C3_quality_weighted_crc"
 
@@ -236,3 +244,108 @@ class QualityWeightedCRC:
                 break
         self.threshold = chosen
         return self
+
+
+class MondrianConformalRiskController:
+    """C4: Class-conditional (Mondrian) Split CRC with global fallback for rare classes."""
+
+    name = "C4_mondrian_crc"
+
+    def __init__(
+        self,
+        alpha: float = 0.10,
+        bound: float = 1.0,
+        num_grid: int = 1001,
+        min_class_images: int = 20,
+    ):
+        self.alpha = float(alpha)
+        self.bound = float(bound)
+        self.num_grid = int(num_grid)
+        self.min_class_images = int(min_class_images)
+        self.global_threshold = 0.0
+        self.class_thresholds: dict[int, float] = {}
+
+    def fit(
+        self,
+        gt_matched_scores_list: list[np.ndarray],
+        gt_classes_list: list[np.ndarray],
+    ) -> "MondrianConformalRiskController":
+        global_ctrl = SplitConformalRiskController(
+            alpha=self.alpha, bound=self.bound, num_grid=self.num_grid
+        ).fit(gt_matched_scores_list)
+        self.global_threshold = float(global_ctrl.threshold)
+
+        per_cls_lists: dict[int, list[np.ndarray]] = {}
+        for gt_s, gt_c in zip(gt_matched_scores_list, gt_classes_list):
+            s_arr = np.asarray(gt_s, dtype=np.float64)
+            c_arr = np.asarray(gt_c, dtype=np.int64)
+            for cid in np.unique(c_arr):
+                mask = c_arr == cid
+                if np.any(mask):
+                    per_cls_lists.setdefault(int(cid), []).append(s_arr[mask])
+
+        self.class_thresholds = {}
+        for cid, g_list in per_cls_lists.items():
+            if len(g_list) >= self.min_class_images:
+                ctrl = SplitConformalRiskController(
+                    alpha=self.alpha, bound=self.bound, num_grid=self.num_grid
+                ).fit(g_list)
+                self.class_thresholds[cid] = float(ctrl.threshold)
+        return self
+
+    def eval_metrics(
+        self,
+        scores_list: list[np.ndarray],
+        tp_list: list[np.ndarray],
+        det_classes_list: list[np.ndarray],
+        gt_scores_list: list[np.ndarray],
+        gt_classes_list: list[np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Compute per-image (fnrs, fdrs, fppis) and overall retention coverage."""
+        fnrs: list[float] = []
+        for g_s, g_c in zip(gt_scores_list, gt_classes_list):
+            s_arr = np.asarray(g_s, dtype=np.float64)
+            c_arr = np.asarray(g_c, dtype=np.int64)
+            if len(s_arr) == 0:
+                continue
+            taus = np.asarray(
+                [self.class_thresholds.get(int(c), self.global_threshold) for c in c_arr],
+                dtype=np.float64,
+            )
+            fnrs.append(float(np.sum(s_arr < taus)) / float(len(s_arr)))
+
+        fdrs: list[float] = []
+        fppis: list[float] = []
+        total = 0
+        kept_total = 0
+        for s, tp, dc in zip(scores_list, tp_list, det_classes_list):
+            s_arr = np.asarray(s, dtype=np.float64)
+            tp_arr = np.asarray(tp, dtype=np.float64)
+            c_arr = np.asarray(dc, dtype=np.int64)
+            total += len(s_arr)
+            if len(s_arr) == 0:
+                fdrs.append(0.0)
+                fppis.append(0.0)
+                continue
+            taus = np.asarray(
+                [self.class_thresholds.get(int(c), self.global_threshold) for c in c_arr],
+                dtype=np.float64,
+            )
+            kept = s_arr >= taus
+            cnt = int(kept.sum())
+            kept_total += cnt
+            if cnt == 0:
+                fdrs.append(0.0)
+                fppis.append(0.0)
+            else:
+                fp_cnt = float(cnt) - float(tp_arr[kept].sum())
+                fdrs.append(fp_cnt / float(cnt))
+                fppis.append(fp_cnt)
+
+        cov = float(kept_total) / float(total) if total > 0 else 0.0
+        return (
+            np.asarray(fnrs, dtype=np.float64),
+            np.asarray(fdrs, dtype=np.float64),
+            np.asarray(fppis, dtype=np.float64),
+            cov,
+        )

@@ -1,7 +1,7 @@
-"""Zero-retrain post-hoc detection calibrators (M0 through M5).
+"""Zero-retrain post-hoc detection calibrators (M0 through M6 + M_iso).
 
 All calibrators expose a common .fit(records) / .predict(records) interface and
-operate strictly on cached predictions + geometric/quality features fitted on cal_clean.
+operate strictly on cached predictions + geometric/quality features fitted on cal_fit.
 """
 
 import numpy as np
@@ -309,9 +309,62 @@ class ClassScaleQualityPromptCalibrator:
         )
 
 
+def _fit_pava_isotonic(scores: np.ndarray, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy Pool Adjacent Violators Algorithm (PAVA) for 1D isotonic regression."""
+    x = np.asarray(scores, dtype=np.float64).reshape(-1)
+    y = np.asarray(targets, dtype=np.float64).reshape(-1)
+    if len(x) == 0:
+        return np.array([0.0, 1.0], dtype=np.float64), np.array([0.5, 0.5], dtype=np.float64)
+
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    ys = y[order]
+
+    # Stack of [sum_y, count, x_min, x_max]
+    blocks: list[list[float]] = []
+    for xi, yi in zip(xs, ys):
+        if blocks and blocks[-1][3] == xi:
+            blocks[-1][0] += float(yi)
+            blocks[-1][1] += 1.0
+        else:
+            blocks.append([float(yi), 1.0, float(xi), float(xi)])
+        while len(blocks) >= 2:
+            m_prev = blocks[-2][0] / blocks[-2][1]
+            m_curr = blocks[-1][0] / blocks[-1][1]
+            if m_prev <= m_curr:
+                break
+            last = blocks.pop()
+            blocks[-1][0] += last[0]
+            blocks[-1][1] += last[1]
+            blocks[-1][3] = last[3]
+
+    knots_x = np.asarray([0.5 * (b[2] + b[3]) for b in blocks], dtype=np.float64)
+    knots_y = np.clip(np.asarray([b[0] / b[1] for b in blocks], dtype=np.float64), 0.0, 1.0)
+    return knots_x, knots_y
+
+
+class IsotonicCalibrator:
+    """M_iso: non-parametric 1D monotonic isotonic regression baseline (PAVA)."""
+
+    name = "M_iso_isotonic"
+
+    def __init__(self):
+        self._knots_x = np.array([0.0, 1.0], dtype=np.float64)
+        self._knots_y = np.array([0.5, 0.5], dtype=np.float64)
+
+    def fit(self, records: dict[str, np.ndarray]) -> "IsotonicCalibrator":
+        self._knots_x, self._knots_y = _fit_pava_isotonic(records["scores"], records["is_tp"])
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        x = np.clip(np.asarray(records["scores"], dtype=np.float64), 0.0, 1.0)
+        return np.clip(np.interp(x, self._knots_x, self._knots_y), 0.0, 1.0)
+
+
 CALIBRATORS = {
     "M0": RawCalibrator,
     "M1": PlattCalibrator,
+    "M_iso": IsotonicCalibrator,
     "M2": ClasswisePlattCalibrator,
     "M3": ScaleAwareCalibrator,
     "M4": ScaleQualityCalibrator,

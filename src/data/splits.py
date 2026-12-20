@@ -82,3 +82,54 @@ def build_bdd_splits(
     }
     assert_disjoint_splits(splits)
     return splits
+
+
+def split_calibration_rows(
+    rows: list[dict], fit_fraction: float = 0.5, seed: int = 42
+) -> tuple[list[dict], list[dict]]:
+    """Split calibration rows into disjoint cal_fit (calibrators) and cal_crc (CRC).
+
+    Groups by scene_key so frames from the same sequence stay in one partition.
+    If all rows share a single scene key (e.g., synthetic smoke tests), falls back
+    to an image-level disjoint split.
+    """
+    if len(rows) < 2:
+        raise ValueError("Need at least 2 calibration rows to split cal_fit and cal_crc.")
+
+    by_scene: dict[str, list[dict]] = {}
+    for row in rows:
+        key = scene_key(str(row["image_id"]))
+        by_scene.setdefault(key, []).append(row)
+
+    rng = random.Random(seed)
+    target_fit = max(1, min(len(rows) - 1, int(round(len(rows) * fit_fraction))))
+
+    if len(by_scene) >= 2:
+        scene_keys = sorted(by_scene.keys())
+        rng.shuffle(scene_keys)
+        cal_fit: list[dict] = []
+        cal_crc: list[dict] = []
+        for idx, sk in enumerate(scene_keys):
+            group = by_scene[sk]
+            if len(cal_fit) < target_fit and (idx < len(scene_keys) - 1 or len(cal_crc) > 0):
+                cal_fit.extend(group)
+            else:
+                cal_crc.extend(group)
+        if not cal_crc:
+            last_sk = scene_keys[-1]
+            moved = by_scene[last_sk]
+            cal_fit = cal_fit[: -len(moved)]
+            cal_crc = moved
+        fit_scenes = {scene_key(str(r["image_id"])) for r in cal_fit}
+        crc_scenes = {scene_key(str(r["image_id"])) for r in cal_crc}
+        assert fit_scenes.isdisjoint(crc_scenes), "Scene leakage between cal_fit and cal_crc."
+    else:
+        ordered = sorted(rows, key=lambda r: str(r["image_id"]))
+        rng.shuffle(ordered)
+        cal_fit = ordered[:target_fit]
+        cal_crc = ordered[target_fit:]
+
+    fit_ids = {str(r["image_id"]) for r in cal_fit}
+    crc_ids = {str(r["image_id"]) for r in cal_crc}
+    assert fit_ids.isdisjoint(crc_ids), "Image leakage between cal_fit and cal_crc."
+    return cal_fit, cal_crc

@@ -6,6 +6,7 @@ import numpy as np
 
 from src.calibration import CALIBRATORS, sigmoid
 from src.conformal import (
+    MondrianConformalRiskController,
     QualityWeightedCRC,
     SplitConformalRiskController,
     filter_detectable_gt,
@@ -13,9 +14,9 @@ from src.conformal import (
     image_fnr_at_threshold,
 )
 from src.data.schema import ImageRecord
-from src.data.splits import assert_disjoint_splits, build_bdd_splits
+from src.data.splits import assert_disjoint_splits, build_bdd_splits, split_calibration_rows
 from src.detectors.grounding_dino import build_prompt_positive_map
-from src.metrics import binary_nll, detection_ece
+from src.metrics import binary_nll, detection_ece, paired_image_bootstrap_ci
 
 
 def _make_record(image_id: str, weather: str = "clear", tod: str = "daytime") -> ImageRecord:
@@ -191,6 +192,42 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
         self.assertEqual(len(gt_filtered[1]), 0)
         fppi = fppi_at_threshold([np.array([0.9, 0.4, 0.1])], [np.array([1, 0, 0])], threshold=0.3)
         self.assertAlmostEqual(float(fppi[0]), 1.0)
+
+    def test_split_calibration_rows_disjoint_and_new_baselines(self):
+        rows = [{"image_id": f"scene{i % 6:02d}-{i:04d}.jpg", "val": i} for i in range(24)]
+        fit_r, crc_r = split_calibration_rows(rows, fit_fraction=0.5, seed=42)
+        self.assertGreater(len(fit_r), 0)
+        self.assertGreater(len(crc_r), 0)
+        fit_ids = {r["image_id"] for r in fit_r}
+        crc_ids = {r["image_id"] for r in crc_r}
+        self.assertTrue(fit_ids.isdisjoint(crc_ids))
+
+        # Isotonic baseline produces bounded non-decreasing predictions.
+        rng = np.random.default_rng(11)
+        scores = rng.uniform(0.0, 1.0, size=200)
+        is_tp = (rng.uniform(0.0, 1.0, size=200) < scores).astype(np.int64)
+        iso = CALIBRATORS["M_iso"]().fit({"scores": scores, "is_tp": is_tp})
+        grid = np.linspace(0.0, 1.0, 21)
+        preds = iso.predict({"scores": grid})
+        self.assertTrue(np.all(preds >= 0.0) and np.all(preds <= 1.0))
+        self.assertTrue(np.all(np.diff(preds) >= -1e-12))
+
+        # Mondrian CRC produces valid per-class thresholds and summary metrics.
+        gt_s = [np.array([0.9, 0.2]), np.array([0.8, 0.7])] * 15
+        gt_c = [np.array([0, 1]), np.array([0, 1])] * 15
+        m_crc = MondrianConformalRiskController(alpha=0.10, min_class_images=10).fit(gt_s, gt_c)
+        self.assertIn(0, m_crc.class_thresholds)
+        self.assertIn(1, m_crc.class_thresholds)
+        fnrs, fdrs, fppis, cov = m_crc.eval_metrics(
+            gt_s, [np.array([1, 0]), np.array([1, 1])] * 15, gt_c, gt_s, gt_c
+        )
+        self.assertEqual(len(fnrs), 30)
+        self.assertTrue(0.0 <= cov <= 1.0)
+
+        # Paired bootstrap detects clear negative delta (b < a).
+        ci = paired_image_bootstrap_ci(np.ones(40) * 0.5, np.ones(40) * 0.3, n_resamples=200, seed=7)
+        self.assertAlmostEqual(ci["mean"], -0.2, places=6)
+        self.assertLess(ci["high"], 0.0)
 
 
 if __name__ == "__main__":

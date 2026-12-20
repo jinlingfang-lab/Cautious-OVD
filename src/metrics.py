@@ -5,8 +5,8 @@ import math
 import numpy as np
 
 
-def detection_ece(conf: np.ndarray, is_tp: np.ndarray, bins: int = 15) -> float:
-    """1D Detection Expected Calibration Error across confidence bins."""
+def detection_ece(conf: np.ndarray, is_tp: np.ndarray, bins: int = 10) -> float:
+    """1D Detection Expected Calibration Error across confidence bins (default 10)."""
     c = np.asarray(conf, dtype=np.float64).reshape(-1)
     y = np.asarray(is_tp, dtype=np.float64).reshape(-1)
     if len(c) == 0:
@@ -74,7 +74,11 @@ def binary_nll(conf: np.ndarray, is_tp: np.ndarray, eps: float = 1e-6) -> float:
 
 
 def failure_auroc(conf: np.ndarray, is_tp: np.ndarray) -> float:
-    """AUROC separating TP (1) vs FP (0) detections using tie-averaged ranks."""
+    """TP-vs-FP ranking AUROC using tie-averaged ranks.
+
+    Note: strictly monotonic 1D rescalings (e.g., M0 -> M1 global Platt) leave
+    ranking AUROC unchanged; it measures discrimination rather than calibration.
+    """
     c = np.asarray(conf, dtype=np.float64).reshape(-1)
     pos = np.asarray(is_tp, dtype=np.float64).reshape(-1) > 0.5
     n_pos = int(pos.sum())
@@ -201,3 +205,20 @@ def bootstrap_ci(
         "low": float(np.quantile(means, alpha / 2.0)),
         "high": float(np.quantile(means, 1.0 - alpha / 2.0)),
     }
+
+
+def paired_image_bootstrap_ci(
+    vals_a: np.ndarray,
+    vals_b: np.ndarray,
+    n_resamples: int = 500,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Paired bootstrap CI for mean(vals_b - vals_a) across matched images."""
+    a = np.asarray(vals_a, dtype=np.float64).reshape(-1)
+    b = np.asarray(vals_b, dtype=np.float64).reshape(-1)
+    if len(a) != len(b):
+        raise ValueError("Paired arrays must have identical length.")
+    valid = (~np.isnan(a)) & (~np.isnan(b))
+    diff = b[valid] - a[valid]
+    return bootstrap_ci(diff, n_resamples=n_resamples, alpha=alpha, seed=seed)
