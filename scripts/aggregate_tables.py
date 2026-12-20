@@ -151,7 +151,9 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
 
     lines.extend([
         "",
-        "### Table 2b: Paired Image-Level Bootstrap ΔNLL (M6 − M1; negative favors M6)",
+        "### Table 2b: Paired Image-Level Bootstrap ΔNLL (M6 − M1; image-averaged, box-unweighted; negative favors M6)",
+        "> Note: Table 2 reports box-pooled NLL; Table 2b averages per-image NLL across matched images (bootstrap resamples images only, excluding calibrator training variance).",
+        "",
         "| Detector | Domain | ΔNLL Mean [95% CI] |",
         "| --- | --- | :---: |",
     ])
@@ -197,25 +199,32 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
 
     lines.extend([
         "",
-        "### Table 3b: Unconditional Zero-Retrain Detector Recall Ceiling & Minimum Achievable FNR",
-        "| Detector | Domain | Images | Recall Ceiling (τ→0) | Unconditional FNR_min |",
-        "| --- | --- | ---: | ---: | ---: |",
+        "### Table 3b: Unconditional Zero-Retrain Detector Recall Ceiling & Total Missed-Object Rate (Unconditional FNR)",
+        "| Detector | Domain | Images | Recall Ceiling (τ→0) | Uncond. FNR_min | Uncond. FNR (C0 / C1 / C2 / C3) |",
+        "| --- | --- | ---: | ---: | ---: | :---: |",
     ])
     for det in DETECTORS:
         s = all_data[det]
         for dom in DOMAINS:
             d_obj = s["calibration"][dom]
+            cdict = s["conformal"][dom]
+            uf = [
+                float(cdict[_find_ctrl_key(cdict, p)].get("unconditional_fnr", float("nan")))
+                for p in ("C0_", "C1_", "C2_", "C3_")
+            ]
             lines.append(
                 f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {d_obj.get('num_images', 0)} | "
                 f"{d_obj.get('unconditional_recall_ceiling', float('nan')):.4f} | "
-                f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} |"
+                f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} | "
+                f"{uf[0]:.4f} / {uf[1]:.4f} / {uf[2]:.4f} / {uf[3]:.4f} |"
             )
 
     lines.extend([
         "",
         "## Table 4: Safety-Critical Classes (pedestrian, rider, traffic light, traffic sign)",
         "> Note: `BDD Mean-Shift` averages `Night`, `Rain`, and `Fog/Snow` (all 4 classes present). "
-        "`DAWN` is reported separately because its annotations contain **`pedestrian` only** (0 `rider`/`traffic light`/`traffic sign` GT boxes).",
+        "`DAWN` is reported separately because its annotations contain **`pedestrian` only** (0 `rider`/`traffic light`/`traffic sign` GT boxes). "
+        "`*` marks a degenerate keep-all operating point (`tau = 0.000`, `coverage = 1.000`) under target `alpha = 0.10`.",
         "",
         "| Detector | Split | M0 (2D-ECE / AUROC) | M1 (2D-ECE / AUROC) | M6 (2D-ECE / AUROC) | C1 (FNR / FDR / FPPI) | C2 (FNR / FDR / FPPI) | C3 (FNR / FDR / FPPI) |",
         "| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -244,8 +253,13 @@ def _build_markdown(all_data: dict[str, dict], safety_data: dict[str, dict]) -> 
                 f"{_mean_conformal(sd, dom_list, 'C2_', 'fdr'):.4f} / "
                 f"{_mean_conformal(sd, dom_list, 'C2_', 'fppi'):.2f}"
             )
+            c3_tau_zero = any(
+                float(sd["conformal"][d][_find_ctrl_key(sd["conformal"][d], "C3_")]["threshold"]) <= 1e-6
+                for d in dom_list
+            )
+            c3_flag = "*" if c3_tau_zero else ""
             c3_str = (
-                f"{_mean_conformal(sd, dom_list, 'C3_', 'fnr'):.4f} / "
+                f"{_mean_conformal(sd, dom_list, 'C3_', 'fnr'):.4f}{c3_flag} / "
                 f"{_mean_conformal(sd, dom_list, 'C3_', 'fdr'):.4f} / "
                 f"{_mean_conformal(sd, dom_list, 'C3_', 'fppi'):.2f}"
             )
@@ -361,7 +375,37 @@ def _build_latex(all_data: dict[str, dict], safety_data: dict[str, dict]) -> str
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Safety-critical subset: BDD Mean-Shift averages Night/Rain/Fog-Snow (all 4 classes); DAWN contains pedestrian only.}}",
+        "\\caption{Unconditional zero-retrain recall ceiling and total missed-object rate (unconditional FNR) for C0--C3 across all four detectors.}",
+        "\\label{tab:uncond_fnr}",
+        "\\begin{tabular}{llcccc}",
+        "\\toprule",
+        "Detector & Domain & Images & Recall Ceiling ($\\tau\\to 0$) & Uncond. $\\mathrm{FNR}_{\\min}$ & Uncond. FNR (C0/C1/C2/C3) \\\\",
+        "\\midrule",
+    ])
+    for d_idx, det in enumerate(DETECTORS):
+        s = all_data[det]
+        for dom in DOMAINS:
+            d_obj = s["calibration"][dom]
+            cdict = s["conformal"][dom]
+            uf = [
+                float(cdict[_find_ctrl_key(cdict, p)].get("unconditional_fnr", float("nan")))
+                for p in ("C0_", "C1_", "C2_", "C3_")
+            ]
+            t.append(
+                f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(DOMAIN_LABELS[dom])} & {d_obj.get('num_images', 0)} & "
+                f"{d_obj.get('unconditional_recall_ceiling', float('nan')):.4f} & "
+                f"{d_obj.get('unconditional_fnr_min', float('nan')):.4f} & "
+                f"{uf[0]:.4f}/{uf[1]:.4f}/{uf[2]:.4f}/{uf[3]:.4f} \\\\"
+            )
+        if d_idx < len(DETECTORS) - 1:
+            t.append("\\midrule")
+    t.extend(["\\bottomrule", "\\end{tabular}", "\\end{table*}", ""])
+
+    t.extend([
+        "\\begin{table*}[t]",
+        "\\centering",
+        "\\small",
+        f"\\caption{{Safety-critical subset: BDD Mean-Shift averages Night/Rain/Fog-Snow (all 4 classes); DAWN contains pedestrian only. $*$ denotes degenerate keep-all ($\\tau=0$, coverage$=1$).}}",
         "\\label{tab:safety_critical}",
         "\\begin{tabular}{llcccccc}",
         "\\toprule",

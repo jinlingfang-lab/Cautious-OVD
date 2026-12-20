@@ -487,14 +487,15 @@ def main() -> None:
         )
 
         controllers = [
-            ("C0_fixed_cov90", c0.threshold, cal_list_sub, gt_cal_eval),
-            ("C1_split_crc_raw", c1.threshold, raw_list_sub, gt_raw_eval),
-            (f"C2_split_crc_{crc_cal_name}", c2.threshold, cal_list_sub, gt_cal_eval),
-            ("C3_quality_weighted_crc", c3.threshold, cal_list_sub, gt_cal_eval),
+            ("C0_fixed_cov90", c0.threshold, cal_list_sub, gt_cal_eval, gt_cal_sub),
+            ("C1_split_crc_raw", c1.threshold, raw_list_sub, gt_raw_eval, gt_raw_sub),
+            (f"C2_split_crc_{crc_cal_name}", c2.threshold, cal_list_sub, gt_cal_eval, gt_cal_sub),
+            ("C3_quality_weighted_crc", c3.threshold, cal_list_sub, gt_cal_eval, gt_cal_sub),
         ]
         ctrl_out = {}
-        for ctrl_name, tau, s_list, gt_list in controllers:
+        for ctrl_name, tau, s_list, gt_list, gt_uncond in controllers:
             fnrs = image_fnr_at_threshold(gt_list, tau)
+            uncond_fnrs = image_fnr_at_threshold(gt_uncond, tau)
             ci = bootstrap_ci(fnrs, n_resamples=args.bootstrap_resamples, seed=args.seed)
             fdr_vals = box_fdr_at_threshold(s_list, tp_list_sub, tau)
             fppi_vals = fppi_at_threshold(s_list, tp_list_sub, tau)
@@ -503,6 +504,7 @@ def main() -> None:
                 "fnr": ci["mean"],
                 "fnr_ci_low": ci["low"],
                 "fnr_ci_high": ci["high"],
+                "unconditional_fnr": float(uncond_fnrs.mean()) if len(uncond_fnrs) > 0 else float("nan"),
                 "fdr": float(fdr_vals.mean()) if len(fdr_vals) > 0 else 0.0,
                 "fppi": float(fppi_vals.mean()) if len(fppi_vals) > 0 else 0.0,
                 "coverage": retention_coverage_at_threshold(s_list, tau),
@@ -511,12 +513,17 @@ def main() -> None:
         m_fnrs, m_fdrs, m_fppis, m_cov = c4.eval_metrics(
             cal_list_sub, tp_list_sub, det_cls_sub, gt_cal_eval, gt_cls_eval
         )
+        m_uncond_fnrs, _, _, _ = c4.eval_metrics(
+            cal_list_sub, tp_list_sub, det_cls_sub, gt_cal_sub, gt_cls_sub
+        )
         m_ci = bootstrap_ci(m_fnrs, n_resamples=args.bootstrap_resamples, seed=args.seed)
         ctrl_out[f"C4_mondrian_crc_{crc_cal_name}"] = {
             "threshold": float(c4.global_threshold),
+            "class_thresholds": {str(k): float(v) for k, v in sorted(c4.class_thresholds.items())},
             "fnr": m_ci["mean"],
             "fnr_ci_low": m_ci["low"],
             "fnr_ci_high": m_ci["high"],
+            "unconditional_fnr": float(m_uncond_fnrs.mean()) if len(m_uncond_fnrs) > 0 else float("nan"),
             "fdr": float(m_fdrs.mean()) if len(m_fdrs) > 0 else 0.0,
             "fppi": float(m_fppis.mean()) if len(m_fppis) > 0 else 0.0,
             "coverage": float(m_cov),
@@ -549,7 +556,7 @@ def main() -> None:
     lines = [
         "# Benchmark Summary",
         "",
-        f"Disjoint calibration split: `cal_fit={len(cal_fit_rows)}` images, `cal_crc={len(cal_crc_rows)}` images, `ece_bins=10`.",
+        f"Disjoint calibration split: `cal_fit={len(cal_fit_rows)}` images, `cal_crc={len(cal_crc_rows)}` images, `ece_bins=10`. Paired NLL CIs are image-averaged (box-unweighted).",
         "",
     ]
     lines.append("## Calibration (10-bin D-ECE / 2D-ECE / NLL / Ranking-AUROC)")

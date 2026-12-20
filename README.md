@@ -20,7 +20,7 @@ Without retraining detector backbones, `cautious-ovd` investigates three researc
 
 ## Experimental Design (Strict Disjoint Calibration Split)
 
-All models are evaluated on **scene-disjoint splits** (`assert_disjoint_splits`). Critically, `cal_clean` (`N=2,000`) is **further split by scene into two strictly disjoint halves** (`split_calibration_rows`, zero `image_id` or `scene_key` overlap):
+All models are evaluated on **disjoint splits** (`assert_disjoint_splits`). Critically, `cal_clean` (`N=2,000`) is **further split into two disjoint halves** (`split_calibration_rows`, zero `image_id` or `scene_key` overlap — `948` vs. `942` scene keys across `1,000 / 1,000` images; note this is `image-disjoint + scene_key-disjoint`, not full video-sequence grouping):
 - **`cal_fit` (`1,000` images):** fits calibrators `M1–M6` and `M_iso`.
 - **`cal_crc` (`1,000` images):** fits conformal thresholds `C0–C4` and `C3` source quality statistics.
 
@@ -64,7 +64,9 @@ All models are evaluated on **scene-disjoint splits** (`assert_disjoint_splits`)
 | YOLO11s (Closed) | Night | 0.1961 | 0.0712 / 0.0712 / 0.8486 | 0.0124 / 0.0214 / 0.8486 | **0.0062** / **0.0197** / 0.3217 | 0.0181 / 0.0209 / **0.3110** / **0.8639** |
 | YOLO11s (Closed) | DAWN | 0.5341 | 0.0750 / 0.0760 / 0.9099 | 0.0191 / **0.0221** / 0.9099 | 0.0197 / 0.0222 / 0.3296 | **0.0186** / 0.0391 / **0.3295** / **0.9109** |
 
-**Paired image-level bootstrap `ΔNLL (M6 − M1)` on ID Clear (negative favors `M6`):** `YOLO-World-S`: `-0.0577 [-0.0608, -0.0546]`; `YOLO-World-L`: `-0.0891 [-0.0936, -0.0847]`; `Grounding DINO-T`: `-0.0292 [-0.0303, -0.0283]`; `YOLO11s`: `-0.0345 [-0.0371, -0.0320]`. All four CIs are strictly negative on ID Clear and Night.
+**Table note:** **Bold** = best among the four **displayed columns** (`M0`, `M1`, `M_iso`, `M6`); see `outputs/paper/paper_tables.md` Table 2 for the full `M0–M6 + M_iso` ladder.
+
+**Paired image-level bootstrap `ΔNLL (M6 − M1)` on ID Clear (image-averaged, box-unweighted; negative favors `M6`; bootstrap resamples images only, excluding calibrator training variance):** `YOLO-World-S`: `-0.0577 [-0.0608, -0.0546]`; `YOLO-World-L`: `-0.0891 [-0.0936, -0.0847]`; `Grounding DINO-T`: `-0.0292 [-0.0303, -0.0283]`; `YOLO11s`: `-0.0345 [-0.0371, -0.0320]`. All four CIs are strictly negative on ID Clear and Night.
 
 ![Scale-stratified miscalibration on ID clear daytime (10-bin ECE)](assets/fig1_scale_miscalibration.png)
 
@@ -91,18 +93,31 @@ All models are evaluated on **scene-disjoint splits** (`assert_disjoint_splits`)
 
 ## Key Answers & Honest Limitations
 
-- **Answer to RQ1 (Global `D-ECE` hides scale bias):** Even under equal `10`-bin evaluation, `M1` leaves substantial `2D-ECE` relative to global `D-ECE` on ID Clear (`YOLO-World-S`: `0.0039` vs. `0.0494`; `YOLO-World-L`: `0.0083` vs. `0.0449`; `YOLO11s`: `0.0081` vs. `0.0413`; `Grounding DINO-T`: `0.0023` vs. `0.0093`). Raw overconfidence is largest in CNN OVDs (`0.2132–0.3101`) vs. closed-set `YOLO11s` (`0.0927`) and Transformer `Grounding DINO-T` (`0.0629`).
-- **Answer to RQ2 (Nuanced win, not universal):** On **ID Clear**, `M6` achieves the best `2D-ECE`, `NLL`, and `Ranking-AUROC` on all four detectors (all paired `ΔNLL` CIs strictly negative), beating both `M1` and `M_iso`. On **global `D-ECE` (ID)** and **mean shifted `D-ECE`**, simple `M1` or `M_iso` already matches or beats `M6` on 3/4 detectors (`YOLO-World-S/L`, `YOLO11s`), while `M6` consistently achieves the lowest shifted `NLL` and highest shifted `Ranking-AUROC`.
-- **Answer to RQ3 (Explicit FNR ↔ FPPI trade-off):**
-  - `C0` (90% retention coverage on `M6` scores) achieves the lowest `FNR` (`0.0002–0.0145`) only by inflating `FPPI` sharply (e.g., `YOLO-World-S` Night: `17.84` vs `C2` `6.66`; `Grounding DINO-T`: degenerate `tau = 0.000`, `FPPI = 254.44`).
-  - At matched `FNR ≈ 0.093–0.101` on ID Clear, `C2 (M6)` cuts false alarms inside every detector vs. raw `C1` (e.g., `YOLO-World-L` `FPPI 7.12 → 4.98`, `Grounding DINO-T` `56.59 → 29.14`).
-  - On **Night**, unadapted `C1/C2` miss the `0.10` budget (`0.1555–0.1957`). Transductive `C3 (QW-CRC)` lowers thresholds conservatively and pushes Night post-proposal `FNR` down to `0.0624–0.0790` (all 95% CIs `< 0.10`), **at the cost of `1.6×–2.4×` higher `FPPI`** (`YOLO-World-L`: `3.72 → 6.17`, `YOLO-World-S`: `6.66 → 12.32`, `YOLO11s`: `9.02 → 18.69`, `Grounding DINO-T`: `26.12 → 62.05`). On `Fog/Snow`, `C3` point estimates sit slightly above `0.10` on `YOLO-World-S` (`0.1061 [0.0955, 0.1177]`), `YOLO-World-L` (`0.1050 [0.0945, 0.1160]`), and `YOLO11s` (`0.1019 [0.0907, 0.1145]`) — we do **not** claim an exact distribution-free guarantee under shift.
-  - `C4` (Mondrian per-class CRC) keeps slightly higher overall `FNR` and `FPPI` than global `C2` due to rare classes pulling thresholds down.
+- **Answer to RQ1 (Global `D-ECE` hides scale bias):** Even under equal `10`-bin confidence binning, `M1` leaves substantial `2D-ECE` relative to global `D-ECE` on ID Clear (`YOLO-World-S`: `0.0039` vs. `0.0494`; `YOLO-World-L`: `0.0083` vs. `0.0449`; `YOLO11s`: `0.0081` vs. `0.0413`; `Grounding DINO-T`: `0.0023` vs. `0.0093`). Note that `2D-ECE` (`10×3 = 30` cells) is a finer joint partition, so its raw magnitude is not directly subtractable from 10-bin 1D `D-ECE`. Raw overconfidence is largest in CNN OVDs (`0.2132–0.3101`) vs. closed-set `YOLO11s` (`0.0927`) and Transformer `Grounding DINO-T` (`0.0629`).
+- **Answer to RQ2 (Nuanced win, not universal):** Compared with `M1` and `M_iso`, `M6` lowers ID `2D-ECE` on all four detectors; across the full `M1–M6` ladder, `M6` is best on `YOLO-World-L` (`0.0319`) and `Grounding DINO-T` (`0.0036`), while `M5`/`M3` are slightly lower on `YOLO-World-S` (`0.0194` vs. `0.0223`) and `YOLO11s` (`0.0203` vs. `0.0219`) — gap `≤ 0.003`. On **ID global `D-ECE`**, `M1` or `M_iso` matches or beats `M6` on **4/4 detectors** (`M1` alone on 3/4; `M_iso` also beats `M6` on `Grounding DINO-T`, `0.0009` vs. `0.0020`). Across shifted domains, `M6` has the highest **shifted `Ranking-AUROC`** on all four detectors (`0.8701 / 0.8598 / 0.9641 / 0.8992`); its **shifted `NLL`** is lowest on `YOLO-World-L` (`0.4652`) and `Grounding DINO-T` (`0.0784`), while class-wise `M2` is lower on `YOLO-World-S` (`0.3908` vs. `0.3966`) and `YOLO11s` (`0.3049` vs. `0.3075`), and `M1`/`M_iso` have lower mean shifted `D-ECE` on 3/4 detectors (`YOLO-World-S/L`, `YOLO11s`).
+- **Answer to RQ3 (Explicit FNR ↔ FPPI trade-off, conditional vs. unconditional):**
+  - `C0` (90% retention coverage on `M6` scores) achieves the lowest post-proposal `FNR` (`0.0002–0.0145`) and the **lowest unconditional total missed-object rate** across all four detectors, only by inflating `FPPI` sharply (e.g., `YOLO-World-S` Night: `17.84` vs `C2` `6.66`; `Grounding DINO-T`: degenerate `tau = 0.000`, `FPPI = 254.44`).
+  - At matched post-proposal `FNR ≈ 0.093–0.101` on ID Clear, `C2 (M6)` cuts false alarms inside every detector vs. raw `C1` (e.g., `YOLO-World-L` `FPPI 7.12 → 4.98`, `Grounding DINO-T` `56.59 → 29.14`).
+  - On **Night**, unadapted `C1/C2` miss `0.10` (`0.1555–0.1957`). Transductive `C3 (QW-CRC)` lowers thresholds conservatively and pushes Night **post-proposal conditional `FNR`** down to `0.0624–0.0790` (all 95% CIs `< 0.10`), **at the cost of `1.6×–2.4×` higher `FPPI`**, while the **unconditional total missed-object rate** (`outputs/paper/paper_tables.md` Table 3b) remains dominated by the proposal recall ceiling: Night `Uncond. FNR (C0 / C1 / C2 / C3)` is `0.5583 / 0.6402 / 0.6373 / 0.5827` (`YOLO-World-S`), `0.5122 / 0.5791 / 0.5958 / 0.5428` (`YOLO-World-L`), `0.1668 / 0.2935 / 0.2981 / 0.2205` (`Grounding DINO-T`), and `0.5498 / 0.6269 / 0.6285 / 0.5758` (`YOLO11s`). On `Fog/Snow`, `C3` point estimates sit slightly above `0.10` on `YOLO-World-S` (`0.1061 [0.0955, 0.1177]`), `YOLO-World-L` (`0.1050 [0.0945, 0.1160]`), and `YOLO11s` (`0.1019 [0.0907, 0.1145]`) — we do **not** claim an exact distribution-free guarantee under shift.
+  - `C4` (Mondrian per-class CRC, per-class thresholds persisted in `summary.json`) keeps slightly higher overall `FNR` and `FPPI` than global `C2` due to rare classes pulling thresholds down.
 - **Measured Local Latency (RTX 4060 Laptop GPU, `1280×720`, `scripts/bench_latency.py`):**
   - `yolo-world-l` (`mean_boxes=23.5`): `quality=5.489 ms` + `m6_cal=0.097 ms` + `gate=0.0017 ms` = **`5.588 ms/image`**.
   - `grounding-dino-t` (`mean_boxes=300.0`): `quality=6.241 ms` + `m6_cal=0.156 ms` + `gate=0.0025 ms` = **`6.399 ms/image`**.
   - *(Measured on synthetic `1280×720` frame tensors with real cached box features; excludes offline transductive `C3` batch fitting.)*
-- **Additional Honest Limitations:** (1) `C3` is **transductive** (needs a batch of unlabeled target-domain quality features); (2) `DAWN` safety-critical annotations contain **`pedestrian` only** (zero `rider`/`traffic light`/`traffic sign` GT) and exhibit strong cross-dataset base-rate/resolution shift (`M1/M6` increase `2D-ECE` on `DAWN` `pedestrian`); (3) single calibration split seed (`seed = 42`), BDD100K/DAWN possible intra-video correlation affecting bootstrap CIs; (4) `Grounding DINO-T` `pre_cap=1200` + `max_det=300` affects candidate density; (5) `prompt_score_std` records `0` when an alternate prompt misses a box and scales with score magnitude; (6) `scale_bucket` uses COCO absolute pixel-area thresholds, so `DAWN` (`254×320..2667×1804`) differs in scale distribution from `BDD100K` (`1280×720`).
+- **Additional Honest Limitations:** (1) `C3` is **transductive** (needs a batch of unlabeled target-domain quality features); (2) `DAWN` safety-critical annotations contain **`pedestrian` only** (zero `rider`/`traffic light`/`traffic sign` GT) and exhibit strong cross-dataset base-rate/resolution shift (`M0 → M1 / M6` increases `2D-ECE` on `DAWN` `pedestrian`); (3) single calibration split seed (`seed = 42`), `image-disjoint + scene_key-disjoint` rather than full video-sequence grouping, so intra-video correlation may affect bootstrap CIs (which also exclude calibrator training variance); (4) `Grounding DINO-T` `pre_cap=1200` + `max_det=300` affects candidate density; (5) `prompt_score_std` records `0` when an alternate prompt misses a box and scales with score magnitude; (6) `scale_bucket` uses COCO absolute pixel-area thresholds, so `DAWN` (widths `254–2667`, heights `161–1950`) differs in scale distribution from `BDD100K` (`1280×720`).
+
+## References
+
+1. Guo et al., *On Calibration of Modern Neural Networks*, ICML 2017.
+2. Ovadia et al., *Can You Trust Your Model's Uncertainty? Evaluating Predictive Uncertainty Under Dataset Shift*, NeurIPS 2019.
+3. Küppers et al., *Multivariate Confidence Calibration for Object Detection*, CVPR 2020 Workshops.
+4. Tibshirani et al., *Conformal Prediction Under Covariate Shift*, NeurIPS 2019.
+5. Angelopoulos et al., *Conformal Risk Control*, ICLR 2024.
+6. Andéol et al., *Confident Object Detection via Conformal Prediction and Conformal Risk Control: an Application to Railway Signaling*, COPA 2023 (PMLR Vol. 204).
+7. Cheng et al., *YOLO-World: Real-Time Open-Vocabulary Object Detection*, CVPR 2024.
+8. Liu et al., *Grounding DINO: Marrying DINO with Grounded Pre-Training for Open-Set Object Detection*, ECCV 2024.
+9. Yu et al., *BDD100K: A Diverse Driving Dataset for Heterogeneous Multitask Learning*, CVPR 2020.
+10. Kenk & Hassaballah, *DAWN: Vehicle Detection in Adverse Weather Nature Dataset*, arXiv:2008.05402, 2020.
 
 ## Reproducibility
 
