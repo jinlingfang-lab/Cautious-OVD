@@ -190,8 +190,8 @@ def _build_markdown(
         "`Ranking-AUROC` measures TP-vs-FP discrimination (invariant to monotonic 1D scaling such as `M0 -> M1`).",
         "",
         "## Table 1: Cross-Detector Detection & Calibration Shift Summary",
-        "| Detector | Domain | mAP@50 | M0 (D-ECE / 2D-ECE / AUROC) | M1 (D-ECE / 2D-ECE / AUROC) | M_iso (D-ECE / 2D-ECE / NLL) | M6 (D-ECE / 2D-ECE / NLL / AUROC) |",
-        "| --- | --- | ---: | :---: | :---: | :---: | :---: |",
+        "| Detector | Domain | mAP@50 | M0 (D-ECE / 2D-ECE / AUROC) | M1 (D-ECE / 2D-ECE / AUROC) | M_iso (D-ECE / 2D-ECE / NLL) | M_kuppers (D-ECE / 2D-ECE / NLL / AUROC) | M6 (D-ECE / 2D-ECE / NLL / AUROC) |",
+        "| --- | --- | ---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for det in DETECTORS:
@@ -201,19 +201,21 @@ def _build_markdown(
             m0 = d_obj["calibrators"]["M0"]
             m1 = d_obj["calibrators"]["M1"]
             mi = d_obj["calibrators"]["M_iso"]
+            mk = d_obj["calibrators"]["M_kuppers"]
             m6 = d_obj["calibrators"]["M6"]
             lines.append(
                 f"| {DETECTOR_LABELS[det]} | {DOMAIN_LABELS[dom]} | {d_obj['mAP50']:.4f} | "
                 f"{m0['d_ece']:.4f} / {m0['scale_2d_ece']:.4f} / {m0['failure_auroc']:.4f} | "
                 f"{m1['d_ece']:.4f} / {m1['scale_2d_ece']:.4f} / {m1['failure_auroc']:.4f} | "
                 f"{mi['d_ece']:.4f} / {mi['scale_2d_ece']:.4f} / {mi['nll']:.4f} | "
+                f"{mk['d_ece']:.4f} / {mk['scale_2d_ece']:.4f} / {mk['nll']:.4f} / {mk['failure_auroc']:.4f} | "
                 f"{m6['d_ece']:.4f} / {m6['scale_2d_ece']:.4f} / {m6['nll']:.4f} / {m6['failure_auroc']:.4f} |"
             )
 
     lines.extend([
         "",
         "## Table 2: Calibration Ablation Ladder (M0–M6 + M_iso + M_kuppers, equal 10-bin ECE)",
-        "> Note: `M_kuppers` implements Küppers et al. (CVPRW 2020) multivariate logistic calibration on `[logit(s), cx, cy, w, h]` (normalized by image width/height, identical `l2=1e-4` solver).",
+        "> Note: `M_kuppers` implements the independent logistic calibration of Küppers et al. (CVPRW 2020, Eq. 5 of [3]) on `[logit(s), cx, cy, w, h]` (normalized by image width/height, identical `l2=1e-4` solver).",
         "",
         "| Detector | Cal | ID D-ECE | ID 2D-ECE | ID NLL | ID AUROC | Shift D-ECE | Shift 2D-ECE | Shift NLL | Shift AUROC | ID S / M / L ECE |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
@@ -379,9 +381,9 @@ def _build_latex(
         "\\small",
         f"\\caption{{Cross-detector $\\mathrm{{mAP}}_{{50}}$ and equal {ece_bins}-bin calibration under ID and adverse-weather shift (disjoint cal\\_fit / cal\\_crc split).}}",
         "\\label{tab:main_shift}",
-        "\\begin{tabular}{llccccc}",
+        "\\begin{tabular}{llcccccc}",
         "\\toprule",
-        "Detector & Domain & mAP@50 & M0 (D-ECE/2D/AUROC) & M1 (D-ECE/2D/AUROC) & M\\_iso (D-ECE/2D/NLL) & M6 (D-ECE/2D/NLL/AUROC) \\\\",
+        "Detector & Domain & mAP@50 & M0 (D-ECE/2D/AUROC) & M1 (D-ECE/2D/AUROC) & M\\_iso (D-ECE/2D/NLL) & M\\_kuppers (D-ECE/2D/NLL/AUROC) & M6 (D-ECE/2D/NLL/AUROC) \\\\",
         "\\midrule",
     ]
     for d_idx, det in enumerate(DETECTORS):
@@ -391,12 +393,14 @@ def _build_latex(
             m0 = d_obj["calibrators"]["M0"]
             m1 = d_obj["calibrators"]["M1"]
             mi = d_obj["calibrators"]["M_iso"]
+            mk = d_obj["calibrators"]["M_kuppers"]
             m6 = d_obj["calibrators"]["M6"]
             t.append(
                 f"{_tex_escape(DETECTOR_LABELS[det])} & {_tex_escape(DOMAIN_LABELS[dom])} & {d_obj['mAP50']:.4f} & "
                 f"{m0['d_ece']:.4f}/{m0['scale_2d_ece']:.4f}/{m0['failure_auroc']:.4f} & "
                 f"{m1['d_ece']:.4f}/{m1['scale_2d_ece']:.4f}/{m1['failure_auroc']:.4f} & "
                 f"{mi['d_ece']:.4f}/{mi['scale_2d_ece']:.4f}/{mi['nll']:.4f} & "
+                f"{mk['d_ece']:.4f}/{mk['scale_2d_ece']:.4f}/{mk['nll']:.4f}/{mk['failure_auroc']:.4f} & "
                 f"{m6['d_ece']:.4f}/{m6['scale_2d_ece']:.4f}/{m6['nll']:.4f}/{m6['failure_auroc']:.4f} \\\\"
             )
         if d_idx < len(DETECTORS) - 1:
@@ -407,7 +411,7 @@ def _build_latex(
         "\\begin{table*}[t]",
         "\\centering",
         "\\small",
-        f"\\caption{{Calibration ablation ladder (M0--M6 + M\\_iso + M\\_kuppers, equal {ece_bins}-bin ECE) on ID clear daytime and mean across four shifted domains. M\\_kuppers implements K\\\"uppers et al. (CVPRW 2020) multivariate logistic calibration on $[\\mathrm{{logit}}(s), c_x, c_y, w, h]$.}}",
+        f"\\caption{{Calibration ablation ladder (M0--M6 + M\\_iso + M\\_kuppers, equal {ece_bins}-bin ECE) on ID clear daytime and mean across four shifted domains. M\\_kuppers implements the independent logistic calibration of K\\\"uppers et al. (CVPRW 2020, Eq. 5 of [3]) on $[\\mathrm{{logit}}(s), c_x, c_y, w, h]$.}}",
         "\\label{tab:ablation}",
         "\\begin{tabular}{llccccccccc}",
         "\\toprule",
