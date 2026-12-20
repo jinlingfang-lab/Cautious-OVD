@@ -23,15 +23,37 @@ def sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-z_arr))
 
 
+def _append_class_onehot(
+    x_std: np.ndarray, class_ids: np.ndarray, num_classes: int
+) -> np.ndarray:
+    cls_idx = np.clip(np.asarray(class_ids, dtype=np.int64), 0, num_classes - 1)
+    onehot = np.eye(num_classes, dtype=np.float64)[cls_idx]
+    return np.column_stack([x_std, onehot])
+
+
 def _fit_logistic(
-    features: np.ndarray, targets: np.ndarray, l2: float = 1e-4, max_iter: int = 120
-) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-    """Fit L2-regularized logistic regression with feature standardization."""
+    features: np.ndarray,
+    targets: np.ndarray,
+    l2: float = 1e-4,
+    max_iter: int = 120,
+    clip_z: float | None = None,
+    clip_from: int = 1,
+    class_ids: np.ndarray | None = None,
+    num_classes: int | None = None,
+) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, int]:
+    """Fit L2-regularized logistic regression with standardization and optional z-clipping."""
     x_np = np.asarray(features, dtype=np.float64)
     y_np = np.asarray(targets, dtype=np.float64).reshape(-1)
     mean = x_np.mean(axis=0)
     std = np.where(x_np.std(axis=0) > 1e-6, x_np.std(axis=0), 1.0)
     x_std = (x_np - mean) / std
+    if clip_z is not None and x_std.shape[1] > clip_from:
+        x_std[:, clip_from:] = np.clip(x_std[:, clip_from:], -clip_z, clip_z)
+
+    resolved_classes = 0
+    if class_ids is not None:
+        resolved_classes = int(num_classes or (int(np.max(class_ids)) + 1))
+        x_std = _append_class_onehot(x_std, class_ids, resolved_classes)
 
     x_t = torch.tensor(x_std, dtype=torch.float64)
     y_t = torch.tensor(y_np, dtype=torch.float64)
@@ -54,14 +76,23 @@ def _fit_logistic(
         float(b.detach().cpu().item()),
         mean.astype(np.float64),
         std.astype(np.float64),
+        resolved_classes,
     )
 
 
 def _predict_logistic(
-    features: np.ndarray, params: tuple[np.ndarray, float, np.ndarray, np.ndarray]
+    features: np.ndarray,
+    params: tuple[np.ndarray, float, np.ndarray, np.ndarray, int],
+    clip_z: float | None = None,
+    clip_from: int = 1,
+    class_ids: np.ndarray | None = None,
 ) -> np.ndarray:
-    w, b, mean, std = params
+    w, b, mean, std, resolved_classes = params
     x_std = (np.asarray(features, dtype=np.float64) - mean) / std
+    if clip_z is not None and x_std.shape[1] > clip_from:
+        x_std[:, clip_from:] = np.clip(x_std[:, clip_from:], -clip_z, clip_z)
+    if resolved_classes > 0 and class_ids is not None:
+        x_std = _append_class_onehot(x_std, class_ids, resolved_classes)
     return sigmoid(x_std @ w + b)
 
 
@@ -170,12 +201,13 @@ class ScaleAwareCalibrator:
 
 
 class ScaleQualityCalibrator:
-    """M4: scale features + 7D no-reference image quality features."""
+    """M4: scale features + z-clipped 7D no-reference image quality features."""
 
     name = "M4_scale_quality"
 
-    def __init__(self, l2: float = 1e-4):
+    def __init__(self, l2: float = 1e-4, clip_z: float = 3.0):
         self.l2 = l2
+        self.clip_z = clip_z
         self._params = None
 
     def _features(self, records: dict[str, np.ndarray]) -> np.ndarray:
@@ -184,11 +216,11 @@ class ScaleQualityCalibrator:
     def fit(self, records: dict[str, np.ndarray]) -> "ScaleQualityCalibrator":
         x = self._features(records)
         y = np.asarray(records["is_tp"], dtype=np.float64)
-        self._params = _fit_logistic(x, y, l2=self.l2)
+        self._params = _fit_logistic(x, y, l2=self.l2, clip_z=self.clip_z, clip_from=1)
         return self
 
     def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
-        return _predict_logistic(self._features(records), self._params)
+        return _predict_logistic(self._features(records), self._params, clip_z=self.clip_z, clip_from=1)
 
 
 class PromptConsistencyCalibrator:
@@ -196,8 +228,9 @@ class PromptConsistencyCalibrator:
 
     name = "M5_scale_quality_prompt"
 
-    def __init__(self, l2: float = 1e-4):
+    def __init__(self, l2: float = 1e-4, clip_z: float = 3.0):
         self.l2 = l2
+        self.clip_z = clip_z
         self._has_prompt_feats = False
         self._params = None
 
@@ -215,7 +248,7 @@ class PromptConsistencyCalibrator:
         )
         x = self._features(records, self._has_prompt_feats)
         y = np.asarray(records["is_tp"], dtype=np.float64)
-        self._params = _fit_logistic(x, y, l2=self.l2)
+        self._params = _fit_logistic(x, y, l2=self.l2, clip_z=self.clip_z, clip_from=1)
         return self
 
     def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
@@ -224,7 +257,56 @@ class PromptConsistencyCalibrator:
             and "prompt_score_std" in records
             and "prompt_iou_agree" in records
         )
-        return _predict_logistic(self._features(records, use_prompt), self._params)
+        return _predict_logistic(
+            self._features(records, use_prompt), self._params, clip_z=self.clip_z, clip_from=1
+        )
+
+
+class ClassScaleQualityPromptCalibrator:
+    """M6: Full Cautious-OVD calibrator (class intercepts + scale + z-clipped quality + prompt)."""
+
+    name = "M6_class_scale_quality_prompt"
+
+    def __init__(self, l2: float = 1e-4, clip_z: float = 3.0):
+        self.l2 = l2
+        self.clip_z = clip_z
+        self._has_prompt_feats = False
+        self._params = None
+
+    def _features(self, records: dict[str, np.ndarray], with_prompt: bool) -> np.ndarray:
+        base = np.column_stack([_extract_scale_matrix(records), _extract_quality_matrix(records)])
+        if not with_prompt:
+            return base
+        p_std = np.asarray(records["prompt_score_std"], dtype=np.float64)
+        p_agree = np.asarray(records["prompt_iou_agree"], dtype=np.float64)
+        return np.column_stack([base, p_std, p_agree])
+
+    def fit(self, records: dict[str, np.ndarray]) -> "ClassScaleQualityPromptCalibrator":
+        self._has_prompt_feats = (
+            "prompt_score_std" in records and "prompt_iou_agree" in records
+        )
+        x = self._features(records, self._has_prompt_feats)
+        y = np.asarray(records["is_tp"], dtype=np.float64)
+        c_ids = np.asarray(records["class_ids"], dtype=np.int64)
+        self._params = _fit_logistic(
+            x, y, l2=self.l2, clip_z=self.clip_z, clip_from=1, class_ids=c_ids
+        )
+        return self
+
+    def predict(self, records: dict[str, np.ndarray]) -> np.ndarray:
+        use_prompt = (
+            self._has_prompt_feats
+            and "prompt_score_std" in records
+            and "prompt_iou_agree" in records
+        )
+        c_ids = np.asarray(records["class_ids"], dtype=np.int64)
+        return _predict_logistic(
+            self._features(records, use_prompt),
+            self._params,
+            clip_z=self.clip_z,
+            clip_from=1,
+            class_ids=c_ids,
+        )
 
 
 CALIBRATORS = {
@@ -234,4 +316,5 @@ CALIBRATORS = {
     "M3": ScaleAwareCalibrator,
     "M4": ScaleQualityCalibrator,
     "M5": PromptConsistencyCalibrator,
+    "M6": ClassScaleQualityPromptCalibrator,
 }

@@ -42,6 +42,36 @@ def box_fdr_at_threshold(
     return np.asarray(fdrs, dtype=np.float64)
 
 
+def fppi_at_threshold(
+    scores_list: list[np.ndarray], is_tp_list: list[np.ndarray], threshold: float
+) -> np.ndarray:
+    """Compute per-image False Positives Per Image (FPPI) among retained boxes."""
+    fppis = []
+    for scores, is_tp in zip(scores_list, is_tp_list):
+        s = np.asarray(scores, dtype=np.float64)
+        tp = np.asarray(is_tp, dtype=np.float64)
+        kept = s >= threshold
+        cnt = int(kept.sum())
+        if cnt == 0:
+            fppis.append(0.0)
+        else:
+            fppis.append(float(cnt) - float(tp[kept].sum()))
+    return np.asarray(fppis, dtype=np.float64)
+
+
+def filter_detectable_gt(
+    gt_matched_scores_list: list[np.ndarray], conditional: bool = True
+) -> list[np.ndarray]:
+    """Filter matched GT arrays, optionally keeping only detectable objects (score >= 0)."""
+    if not conditional:
+        return [np.asarray(g, dtype=np.float64) for g in gt_matched_scores_list]
+    out = []
+    for g in gt_matched_scores_list:
+        arr = np.asarray(g, dtype=np.float64)
+        out.append(arr[arr >= 0.0])
+    return out
+
+
 def retention_coverage_at_threshold(
     scores_list: list[np.ndarray], threshold: float
 ) -> float:

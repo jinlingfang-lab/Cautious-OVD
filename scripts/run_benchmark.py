@@ -21,6 +21,9 @@ from src.conformal import (
     FixedThresholdSelector,
     QualityWeightedCRC,
     SplitConformalRiskController,
+    box_fdr_at_threshold,
+    filter_detectable_gt,
+    fppi_at_threshold,
     image_fnr_at_threshold,
     retention_coverage_at_threshold,
 )
@@ -48,6 +51,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--synthetic-demo", action="store_true", help="Run full pipeline on synthetic shifted caches.")
     parser.add_argument("--output-dir", type=str, required=True)
     parser.add_argument("--alpha", type=float, default=0.10)
+    parser.add_argument("--crc-mode", choices=["conditional", "total"], default="conditional")
+    parser.add_argument("--safety-critical-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--bootstrap-resamples", type=int, default=500)
     return parser.parse_args()
@@ -237,10 +242,42 @@ def _compute_split_map(rows: list[dict]) -> float:
     return compute_map(converted)
 
 
+_SAFETY_CRITICAL_IDS = frozenset({0, 1, 8, 9})  # pedestrian, rider, traffic light, traffic sign
+
+
+def _subset_flat_safety(flat: dict[str, np.ndarray], mask: np.ndarray) -> dict[str, np.ndarray]:
+    out = {}
+    for k, v in flat.items():
+        if k == "_offsets":
+            continue
+        out[k] = v[mask]
+    return out
+
+
+def _filter_lists_safety(
+    rows: list[dict],
+    scores_list: list[np.ndarray],
+    tp_list: list[np.ndarray],
+    gt_scores_list: list[np.ndarray],
+    safety_only: bool,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    if not safety_only:
+        return scores_list, tp_list, gt_scores_list
+    out_s, out_tp, out_gt = [], [], []
+    for row, s_arr, tp_arr, gt_arr in zip(rows, scores_list, tp_list, gt_scores_list):
+        det_mask = np.isin(np.asarray(row["class_ids"], dtype=np.int64), list(_SAFETY_CRITICAL_IDS))
+        gt_mask = np.isin(np.asarray(row["gt_classes"], dtype=np.int64), list(_SAFETY_CRITICAL_IDS))
+        out_s.append(s_arr[det_mask])
+        out_tp.append(tp_arr[det_mask])
+        out_gt.append(gt_arr[gt_mask])
+    return out_s, out_tp, out_gt
+
+
 def main() -> None:
     args = parse_args()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    conditional_crc = args.crc_mode == "conditional"
 
     splits = (
         _generate_synthetic_suite(args.seed)
@@ -261,23 +298,34 @@ def main() -> None:
     id_plot_tp = np.zeros(0)
     id_scale_bars: dict[str, dict] = {}
 
-    cal_m4_scores = calibrators["M4"].predict(cal_flat)
-    _, _, cal_gt_raw = _split_scores_per_image(cal_rows, cal_flat["scores"], cal_flat["_offsets"])
-    cal_scores_m4_list, _, cal_gt_m4 = _split_scores_per_image(cal_rows, cal_m4_scores, cal_flat["_offsets"])
+    crc_cal_name = "M6" if "M6" in calibrators else "M4"
+    cal_cal_scores = calibrators[crc_cal_name].predict(cal_flat)
+    cal_raw_list, _, cal_gt_raw_all = _split_scores_per_image(cal_rows, cal_flat["scores"], cal_flat["_offsets"])
+    cal_scores_list, cal_tp_list, cal_gt_all = _split_scores_per_image(cal_rows, cal_cal_scores, cal_flat["_offsets"])
+    _, _, cal_gt_raw_sub = _filter_lists_safety(cal_rows, cal_raw_list, cal_tp_list, cal_gt_raw_all, args.safety_critical_only)
+    cal_scores_sub, _, cal_gt_sub = _filter_lists_safety(cal_rows, cal_scores_list, cal_tp_list, cal_gt_all, args.safety_critical_only)
+    cal_gt_raw = filter_detectable_gt(cal_gt_raw_sub, conditional=conditional_crc)
+    cal_gt_cal = filter_detectable_gt(cal_gt_sub, conditional=conditional_crc)
 
-    c0 = FixedThresholdSelector(target_coverage=0.90).fit(cal_scores_m4_list)
+    c0 = FixedThresholdSelector(target_coverage=1.0 - args.alpha).fit(cal_scores_sub)
     c1 = SplitConformalRiskController(alpha=args.alpha).fit(cal_gt_raw)
-    c2 = SplitConformalRiskController(alpha=args.alpha).fit(cal_gt_m4)
+    c2 = SplitConformalRiskController(alpha=args.alpha).fit(cal_gt_cal)
 
     for split_name, rows in eval_splits.items():
         flat = _flatten_split(rows)
-        is_tp = flat["is_tp"]
-        scale_b = flat["scale_bucket"]
+        if args.safety_critical_only and len(flat.get("class_ids", [])) > 0:
+            sc_mask = np.isin(flat["class_ids"], list(_SAFETY_CRITICAL_IDS))
+            eval_flat = _subset_flat_safety(flat, sc_mask)
+        else:
+            sc_mask = slice(None)
+            eval_flat = flat
+        is_tp = eval_flat["is_tp"]
+        scale_b = eval_flat["scale_bucket"]
         split_map = _compute_split_map(rows)
 
         cal_res = {"mAP50": split_map, "calibrators": {}}
         for m_name, cal_model in calibrators.items():
-            preds = cal_model.predict(flat)
+            preds = cal_model.predict(eval_flat)
             cal_res["calibrators"][m_name] = {
                 "d_ece": detection_ece(preds, is_tp),
                 "scale_2d_ece": scale_2d_detection_ece(preds, scale_b, is_tp),
@@ -295,33 +343,44 @@ def main() -> None:
         calibration_summary[split_name] = cal_res
 
         tgt_quality_img = np.asarray([r["quality"] for r in rows], dtype=np.float64)
-        c3 = QualityWeightedCRC(alpha=args.alpha).fit(cal_gt_m4, cal_quality_img, tgt_quality_img)
+        c3 = QualityWeightedCRC(alpha=args.alpha).fit(cal_gt_cal, cal_quality_img, tgt_quality_img)
 
-        m4_preds = calibrators["M4"].predict(flat)
-        raw_list, _, gt_raw_list = _split_scores_per_image(rows, flat["scores"], flat["_offsets"])
-        m4_list, _, gt_m4_list = _split_scores_per_image(rows, m4_preds, flat["_offsets"])
+        cal_preds = calibrators[crc_cal_name].predict(flat)
+        raw_list, tp_list, gt_raw_list = _split_scores_per_image(rows, flat["scores"], flat["_offsets"])
+        cal_list, _, gt_cal_list = _split_scores_per_image(rows, cal_preds, flat["_offsets"])
+        raw_list_sub, tp_list_sub, gt_raw_sub = _filter_lists_safety(rows, raw_list, tp_list, gt_raw_list, args.safety_critical_only)
+        cal_list_sub, _, gt_cal_sub = _filter_lists_safety(rows, cal_list, tp_list, gt_cal_list, args.safety_critical_only)
+        gt_raw_eval = filter_detectable_gt(gt_raw_sub, conditional=conditional_crc)
+        gt_cal_eval = filter_detectable_gt(gt_cal_sub, conditional=conditional_crc)
 
         controllers = [
-            ("C0_fixed_cov90", c0.threshold, m4_list, gt_m4_list),
-            ("C1_split_crc_raw", c1.threshold, raw_list, gt_raw_list),
-            ("C2_split_crc_M4", c2.threshold, m4_list, gt_m4_list),
-            ("C3_quality_weighted_crc", c3.threshold, m4_list, gt_m4_list),
+            ("C0_fixed_cov90", c0.threshold, cal_list_sub, gt_cal_eval),
+            ("C1_split_crc_raw", c1.threshold, raw_list_sub, gt_raw_eval),
+            (f"C2_split_crc_{crc_cal_name}", c2.threshold, cal_list_sub, gt_cal_eval),
+            ("C3_quality_weighted_crc", c3.threshold, cal_list_sub, gt_cal_eval),
         ]
         ctrl_out = {}
         for ctrl_name, tau, s_list, gt_list in controllers:
             fnrs = image_fnr_at_threshold(gt_list, tau)
             ci = bootstrap_ci(fnrs, n_resamples=args.bootstrap_resamples, seed=args.seed)
+            fdr_vals = box_fdr_at_threshold(s_list, tp_list_sub, tau)
+            fppi_vals = fppi_at_threshold(s_list, tp_list_sub, tau)
             ctrl_out[ctrl_name] = {
                 "threshold": float(tau),
                 "fnr": ci["mean"],
                 "fnr_ci_low": ci["low"],
                 "fnr_ci_high": ci["high"],
+                "fdr": float(fdr_vals.mean()) if len(fdr_vals) > 0 else 0.0,
+                "fppi": float(fppi_vals.mean()) if len(fppi_vals) > 0 else 0.0,
                 "coverage": retention_coverage_at_threshold(s_list, tau),
             }
         conformal_summary[split_name] = ctrl_out
 
     summary = {
         "alpha": args.alpha,
+        "crc_mode": args.crc_mode,
+        "safety_critical_only": bool(args.safety_critical_only),
+        "crc_calibrator": crc_cal_name,
         "synthetic_demo": bool(args.synthetic_demo),
         "calibration": calibration_summary,
         "conformal": conformal_summary,
@@ -340,15 +399,17 @@ def main() -> None:
                 f"{m_vals['scale_2d_ece']:.4f} | {m_vals['nll']:.4f} | {m_vals['failure_auroc']:.4f} |"
             )
     lines.append("")
-    lines.append(f"## Conformal Risk Control (target alpha = {args.alpha:.2f})")
-    lines.append("| Split | Controller | Threshold | Realized FNR (95% CI) | Retention Coverage |")
-    lines.append("| --- | --- | --- | --- | --- |")
+    lines.append(
+        f"## Conformal Risk Control (mode = {args.crc_mode}, target alpha = {args.alpha:.2f}, safety_only = {args.safety_critical_only})"
+    )
+    lines.append("| Split | Controller | Threshold | Realized FNR (95% CI) | Box FDR | FPPI | Retention Coverage |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
     for s_name, c_data in conformal_summary.items():
         for c_name, c_vals in c_data.items():
             lines.append(
                 f"| {s_name} | {c_name} | {c_vals['threshold']:.3f} | "
                 f"{c_vals['fnr']:.4f} [{c_vals['fnr_ci_low']:.4f}, {c_vals['fnr_ci_high']:.4f}] | "
-                f"{c_vals['coverage']:.3f} |"
+                f"{c_vals['fdr']:.4f} | {c_vals['fppi']:.2f} | {c_vals['coverage']:.3f} |"
             )
     with open(out_dir / "tables.md", "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")

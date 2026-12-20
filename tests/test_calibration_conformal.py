@@ -8,10 +8,13 @@ from src.calibration import CALIBRATORS, sigmoid
 from src.conformal import (
     QualityWeightedCRC,
     SplitConformalRiskController,
+    filter_detectable_gt,
+    fppi_at_threshold,
     image_fnr_at_threshold,
 )
 from src.data.schema import ImageRecord
 from src.data.splits import assert_disjoint_splits, build_bdd_splits
+from src.detectors.grounding_dino import build_prompt_positive_map
 from src.metrics import binary_nll, detection_ece
 
 
@@ -128,6 +131,66 @@ class TestSplitsCalibrationConformal(unittest.TestCase):
         c_weighted = QualityWeightedCRC(alpha=0.10).fit(cal_gt, cal_q, tgt_degraded_q)
         self.assertTrue(np.all(c_weighted.weights_ >= 0.1) and np.all(c_weighted.weights_ <= 10.0))
         self.assertLessEqual(c_weighted.threshold, c_unweighted.threshold)
+
+        # Outlier quality values outside [-3, 3] sigma must not explode M6 logits.
+        outlier_test = {
+            "scores": np.array([0.5, 0.5]),
+            "class_ids": np.array([0, 0]),
+            "norm_area": np.array([0.01, 0.01]),
+            "aspect_ratio": np.array([1.0, 1.0]),
+            "center_dist": np.array([0.1, 0.1]),
+            "quality": np.array([[4.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.2], [4.0, 0.5, 0.2, 0.1, 0.05, 50.0, 0.2]]),
+            "prompt_score_std": np.array([0.05, 0.05]),
+            "prompt_iou_agree": np.array([0.8, 0.8]),
+        }
+        m6_fitted = CALIBRATORS["M6"]().fit(
+            {
+                **outlier_test,
+                "scores": np.array([0.2, 0.8, 0.3, 0.7]),
+                "class_ids": np.array([0, 0, 1, 1]),
+                "norm_area": np.array([0.005, 0.02, 0.01, 0.03]),
+                "aspect_ratio": np.array([1.0, 1.2, 0.9, 1.1]),
+                "center_dist": np.array([0.1, 0.2, 0.15, 0.25]),
+                "quality": np.array(
+                    [
+                        [4.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.2],
+                        [4.5, 0.5, 0.2, 0.1, 0.05, 0.01, 0.2],
+                        [3.8, 0.5, 0.2, 0.1, 0.05, 0.03, 0.2],
+                        [4.2, 0.5, 0.2, 0.1, 0.05, 0.02, 0.2],
+                    ]
+                ),
+                "prompt_score_std": np.array([0.02, 0.08, 0.03, 0.09]),
+                "prompt_iou_agree": np.array([0.7, 0.9, 0.75, 0.95]),
+                "is_tp": np.array([0, 1, 0, 1]),
+            }
+        )
+        p_out = m6_fitted.predict(outlier_test)
+        self.assertTrue(np.all(np.isfinite(p_out)) and p_out[1] > 1e-4)
+
+    def test_grounding_dino_positive_map_and_conformal_helpers(self):
+        prompts = ["pedestrian", "traffic light"]
+        text_prompt = "pedestrian. traffic light."
+        # [CLS]=101, pedestrian=2001, .=1012, traffic=3001, light=3002, .=1012, [SEP]=102
+        input_ids = [101, 2001, 1012, 3001, 3002, 1012, 102]
+        offsets = [(0, 0), (0, 10), (10, 11), (12, 19), (20, 25), (25, 26), (0, 0)]
+        pos_map = build_prompt_positive_map(
+            text_prompt=text_prompt,
+            prompts=prompts,
+            input_ids=input_ids,
+            offsets=offsets,
+            special_ids={101, 102},
+            dot_token_id=1012,
+        )
+        self.assertEqual(pos_map.shape, (2, 7))
+        self.assertAlmostEqual(float(pos_map[0, 1]), 1.0)
+        self.assertAlmostEqual(float(pos_map[1, 3]), 0.5)
+        self.assertAlmostEqual(float(pos_map[1, 4]), 0.5)
+
+        gt_filtered = filter_detectable_gt([np.array([0.8, -1.0, 0.3]), np.array([-1.0])], conditional=True)
+        self.assertEqual(len(gt_filtered[0]), 2)
+        self.assertEqual(len(gt_filtered[1]), 0)
+        fppi = fppi_at_threshold([np.array([0.9, 0.4, 0.1])], [np.array([1, 0, 0])], threshold=0.3)
+        self.assertAlmostEqual(float(fppi[0]), 1.0)
 
 
 if __name__ == "__main__":
